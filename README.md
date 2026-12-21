@@ -24,7 +24,7 @@ A cutting-edge Augmented Reality (AR) system for automated assessment of handwri
 
 ```bash
 # Clone repository
-git clone https://github.com/your-username/ar-handwritten-assessment.git
+git clone https://github.com/Infinte-aditya/ar-handwritten-assessment.git
 
 # Install dependencies
 npm install
@@ -46,6 +46,6 @@ src/
 
 ## Links
 
-- [GitHub Repository](https://github.com/your-username/ar-handwritten-assessment)
+- [GitHub Repository](https://github.com/Infinte-aditya/ar-handwritten-assessment)
 - [Hackathon](https://kepler.aichargelabs.com/hackathon/)
 - [Demo Video](https://youtu.be/WMrZNBXbtPs)
