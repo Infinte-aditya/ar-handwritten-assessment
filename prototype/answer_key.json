@@ -1,0 +1,67 @@
+{
+  "title": "Sample General Science Quiz",
+  "questions": [
+    {
+      "id": "Q1",
+      "prompt": "What is the SI unit of force?",
+      "marks": 2,
+      "scheme": "exact",
+      "answer": "Newton",
+      "accept": ["N"]
+    },
+    {
+      "id": "Q2",
+      "prompt": "Which organelle produces ATP in the cell?",
+      "marks": 2,
+      "scheme": "choice",
+      "options": ["A) Nucleus", "B) Mitochondria", "C) Ribosome", "D) Golgi apparatus"],
+      "answer": "B",
+      "accept": ["Mitochondria", "Mitochondrion"]
+    },
+    {
+      "id": "Q3",
+      "prompt": "Solve 2x + 5 = 11. Find x.",
+      "marks": 3,
+      "scheme": "numeric",
+      "answer": 3,
+      "tolerance": 0
+    },
+    {
+      "id": "Q4",
+      "prompt": "Briefly explain how photosynthesis works.",
+      "marks": 5,
+      "scheme": "keywords",
+      "key_points": [
+        { "point": "Uses light energy", "keywords": ["light", "sunlight", "solar"], "marks": 1 },
+        { "point": "Uses carbon dioxide", "keywords": ["carbon dioxide", "co2"], "marks": 1 },
+        { "point": "Uses water", "keywords": ["water"], "marks": 1 },
+        { "point": "Produces glucose", "keywords": ["glucose", "sugar", "carbohydrate"], "marks": 1 },
+        { "point": "Releases oxygen", "keywords": ["oxygen", "o2"], "marks": 1 }
+      ]
+    },
+    {
+      "id": "Q5",
+      "prompt": "What is the smallest prime number?",
+      "marks": 2,
+      "scheme": "exact",
+      "answer": "2",
+      "accept": ["two"]
+    },
+    {
+      "id": "Q6",
+      "prompt": "A car travels 150 km in 3 hours. What is its average speed in km/h?",
+      "marks": 3,
+      "scheme": "numeric",
+      "answer": 50,
+      "tolerance": 0.5
+    },
+    {
+      "id": "Q7",
+      "prompt": "Write the chemical formula of water.",
+      "marks": 3,
+      "scheme": "exact",
+      "answer": "H2O",
+      "accept": ["H2O"]
+    }
+  ]
+}
