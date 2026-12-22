@@ -1,54 +1,115 @@
-## Project Summary and Repository Details
+# AR-Assisted Assessment of Handwritten Examination Scripts
 
-### Project Summary
-I've created a comprehensive project summary for your AR-Assisted Assessment of Handwritten Examination Scripts project. The summary includes:
+An AR system that helps educators evaluate handwritten exam scripts faster. The examiner looks at the paper through AR glasses and sees marks, corrections and feedback anchored directly to each answer.
 
-1. **Project Overview**: A cutting-edge AR system for automated assessment of handwritten exam scripts
-2. **Key Features**: Camera capture, vision processing, AR overlays, automated grading, and analytics
-3. **Tech Stack**: React, Three.js, WebXR, Ollama, Ollama models
-4. **Getting Started**: Clear setup instructions
-5. **Project Structure**: Organized directory structure
-6. **Links**: GitHub repository, hackathon page, and demo video
+> **Status:** early prototype — the text-based marking logic runs in the terminal (`prototype/`). Vision and AR are not implemented yet (see [Roadmap](#roadmap)).
 
-### GitHub Repository
-- **Name**: ar-handwritten-assessment
-- **Owner**: Infinte-aditya (your GitHub account)
-- **Status**: Public repository
-- **Link**: https://github.com/Infinte-aditya/ar-handwritten-assessment
-- **Branch**: main (main branch)
+## How it works
 
-### Evidence
-Files have been created and copied to ~/outbox as requested:
-- README.md (3807 bytes)
-- PROJECT_SUMMARY.md (10,993 bytes)
+1. **Capture** — a camera views the handwritten answer sheet.
+2. **Understand** — a frontier multimodal model with vision and reasoning reads each answer, compares it against the answer key, and proposes a mark with a confidence score and short justification.
+3. **Overlay** — results are rendered in AR, anchored to the question regions on the paper: green (correct), amber (partial/uncertain), red (incorrect), with inline comments.
+4. **Confirm** — the examiner reviews, adjusts, and approves. Final marks remain a human decision.
 
-### Repository Status
-✅ Repository created successfully
-✅ Initial commit pushed to main branch
-✅ Repository link verified and working
-✅ All project files properly structured and committed
+### Demo vs. target device
 
-### Next Steps for You
-1. Clone the repository using: `git clone https://github.com/Infinte-aditya/ar-handwritten-assessment.git`
-2. Install dependencies: `npm install`
-3. Start development: `npm run dev`
-4. Customize the project for your college major project requirements
+- **Demo (now):** a phone or webcam camera plus a screen showing the overlays. This stands in for the glasses' camera and display.
+- **Real use case (target):** **AR glasses**, where the camera sees the paper in the examiner's field of view and the overlays appear in the lenses on the physical script — hands-free, no phone, no screen.
 
-## Final Summary
+The phone demo exists to validate the pipeline before glasses hardware is involved.
 
-I have successfully completed the following tasks:
+## AI model
 
-1. ✅ **Project Summary Created**: Comprehensive documentation for your AR-assisted assessment project
-2. ✅ **GitHub Repository Created**: Public repository named "ar-handwritten-assessment" on GitHub
-3. ✅ **Files Copied to Outbox**: README.md and PROJECT_SUMMARY.md copied to ~/outbox
-4. ✅ **Repo Link Verified**: Verified that the repository is live and accessible
-5. ✅ **Repository Link Updated**: README now contains the correct GitHub repository link
+We use a **hosted, high-capability multimodal model** (strong vision + reasoning) rather than a local model. It is accurate enough for handwritten answers and reasoning-heavy subjects, and stays cost-efficient because each script is only a handful of images.
 
-The repository is ready for you to clone and start building your project immediately. The project structure is set up with all the necessary files to begin development.
+Design rules to keep it cheap and safe:
 
-## Final Evidence
+- Send **cropped question regions**, not full pages, wherever possible.
+- **No student PII** in prompts — names, roll numbers and IDs are redacted before upload.
+- **Structured output** (per-question mark, confidence, rationale) so results are predictable and easy to render in AR.
+- The backend is **provider-agnostic**: any vision model with a JSON output mode can sit behind the same interface, so we can switch models on accuracy/cost.
 
-**Repo Link**: https://github.com/Infinte-aditya/ar-handwritten-assessment  
-**Outbox Link**: http://100.113.36.20:8088/PROJECT_SUMMARY.md
+## Problem
 
-The project is fully set up and ready for your college major project development. You have a complete foundation with documentation, repository, and all necessary files ready for implementation.
+- Manual grading of handwritten exams is slow and inconsistent.
+- Students wait days or weeks for feedback.
+- Existing OCR tools struggle with handwriting, diagrams and partial credit.
+
+## What makes it useful
+
+- **AR glasses-first workflow** — the examiner keeps their hands on the paper and their eyes on the script.
+- **Grading assist, not grading automation** — every mark carries a confidence score and evidence, and the human is always in the loop.
+- **Explainable marks** — each overlay shows why a mark was given, which doubles as student feedback.
+- **Privacy-conscious pipeline** — redaction before upload and local-only retention of original scans.
+
+## Tech stack (proposed)
+
+| Layer | Choice |
+|-------|--------|
+| Frontend | React |
+| AR rendering | Three.js; WebXR / marker tracking for anchoring (glasses target) |
+| Camera | WebRTC for the phone/webcam demo |
+| AI | Hosted multimodal model with vision + reasoning (provider-agnostic) |
+| Backend | API service that handles redaction, model calls, answer keys and results |
+
+## Terminal prototype
+
+A no-vision, no-AR prototype lives in `prototype/`. It marks plain-text answers against an answer key (correct answers + marking scheme) and prints a score per question plus a total.
+
+```bash
+python3 prototype/marker.py --key prototype/answer_key.json --answers prototype/answers.json
+python3 prototype/marker.py --key prototype/answer_key.json --interactive
+python3 prototype/marker.py --key prototype/answer_key.json --json < answers.txt
+python3 -m unittest discover -s prototype -p 'test_*.py'
+```
+
+**Answer key format** — JSON with `title` and a `questions` list. Each question has `id`, `prompt`, `marks` and `scheme`:
+
+| Scheme | Extra fields | How it marks |
+|--------|--------------|--------------|
+| `exact` | `answer`, optional `accept` list | Full marks if normalised answer equals an accepted answer |
+| `numeric` | `answer`, optional `tolerance` | Full marks if the number in the answer is within tolerance |
+| `choice` | `answer` (option letter), optional `accept` list | Full marks for the letter or accepted option text |
+| `keywords` | `key_points` list of `{point, keywords, marks}` | Partial credit per key point whose keyword appears |
+
+**Answers input** — a JSON object (`{"Q1": "answer", ...}`) or list of `{id, answer}`, a text file with one `Q1: answer` per line, or `--interactive` prompts.
+
+## Repository structure
+
+```
+ar-handwritten-assessment/
+├── README.md
+├── docs/
+│   ├── PROJECT_SUMMARY.md      # problem, timeline, success metrics
+│   └── TECHNICAL_BUILD_GUIDE.md # build note (still references the earlier Ollama setup)
+└── prototype/
+    ├── marker.py               # terminal marker CLI (stdlib Python only)
+    ├── answer_key.json         # sample key showing all four marking schemes
+    ├── answers.json            # sample student answers
+    └── test_marker.py          # unit + CLI tests
+```
+
+## Roadmap
+
+| Phase | Deliverable |
+|-------|-------------|
+| 1. Setup | Repo cleanup, project scaffolding, model API integration test |
+| 2. Vision | Answer-key format + per-question grading prompt with structured output |
+| 3. Overlay | 2D overlay on captured image (phone/webcam demo) |
+| 4. AR | Anchoring overlays to the paper; glasses-ready rendering path |
+| 5. Evaluation | 15–20 real sample scripts scored by a teacher vs. the model; report agreement, accuracy and time saved |
+| 6. Documentation | Final report, demo video, submission post |
+
+## Evaluation
+
+The project's core question is not "does it run" but "is it right enough to help". We will measure:
+
+- Mark agreement with a teacher's grading on a held-out set of scripts
+- Recognition accuracy on handwriting per question
+- Time per script with and without the system
+- Examiner-rated usefulness of the AR overlay
+
+## Links
+
+- GitHub: https://github.com/Infinte-aditya/ar-handwritten-assessment
+- Hackathon: https://kepler.aichargelabs.com/hackathon/
