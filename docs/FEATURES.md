@@ -5,6 +5,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 ## Current state
 
 - ✅ Terminal marking prototype (`prototype/marker.py`): text answers graded against a JSON answer key with four schemes (`exact`, `numeric`, `choice`, `keywords`), per-question feedback, totals and grade bands, JSON output, interactive/stdin modes, 13 tests.
+- ✅ Batch grading with CSV export: `--batch` (directory or CSV), `--out` CSV, class summary with averages, per-question stats (23 tests).
 
 ## Milestone 1 — Answer key and input pipeline
 
@@ -31,7 +32,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 ## Milestone 3 — Review and grading workflow
 
 - ✅ Single-student grading report (per question + total)
-- ⬜ Batch grading of a class with class summary and CSV export
+- ✅ Batch grading of a class with class summary and CSV export
 - ⬜ Human-in-the-loop review: approve, adjust marks, add comments
 - ⬜ Missing/invalid answer detection and warnings
 - ⬜ Audit trail of model marks vs. teacher overrides
@@ -73,6 +74,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 ## Next up
 
-1. Batch grading of a class with class summary and CSV export (Milestone 3)
-2. Hosted vision model provider client with structured output (Milestone 2)
-3. Image upload and preprocessing pipeline (Milestone 2)
+1. Hosted vision model provider client with structured output (Milestone 2)
+2. Image upload and preprocessing pipeline (Milestone 2)
+3. YAML/TOML answer key support (Milestone 1)
+4. Human-in-the-loop review: approve, adjust marks, add comments (Milestone 3)
