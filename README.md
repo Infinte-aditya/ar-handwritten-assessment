@@ -94,6 +94,26 @@ Output includes per-student summary, class average/highest/lowest, and per-quest
 
 **Answers input** — a JSON object (`{"Q1": "answer", ...}`) or list of `{id, answer}`, a text file with one `Q1: answer` per line, or `--interactive` prompts.
 
+### Vision model grading (experimental)
+
+Use a hosted multimodal model (OpenRouter, OpenAI, Anthropic) for grading. Requires `VISION_API_KEY` environment variable.
+
+```bash
+# Single student with vision grading (falls back to local if no images)
+export VISION_API_KEY=your_key_here
+python3 prototype/marker.py --key prototype/answer_key.json --vision < answers.txt
+
+# Specify provider and model
+VISION_API_KEY=key python3 prototype/marker.py --key prototype/answer_key.json --vision --vision-provider openrouter --vision-model openai/gpt-4o-mini < answers.txt
+
+# Batch grading with vision
+VISION_API_KEY=key python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --vision
+```
+
+Supported providers: `openrouter` (default), `openai`, `anthropic`.
+
+> **Note:** Current implementation uses a text fallback for grading. Full image-based grading requires sending base64-encoded question images to the vision model (see `vision_client.py`).
+
 ## Repository structure
 
 ```
@@ -105,10 +125,11 @@ ar-handwritten-assessment/
 │   └── FEATURES.md             # project feature roadmap
 └── prototype/
     ├── marker.py               # terminal marker CLI (stdlib Python only)
+    ├── vision_client.py        # provider-agnostic vision model client
     ├── answer_key.json         # sample key showing all four marking schemes
     ├── answers.json            # sample student answers
     ├── class_answers.csv       # sample batch grading input (5 students)
-    └── test_marker.py          # unit + CLI tests (23 tests)
+    └── test_marker.py          # unit + CLI tests (30 tests)
 ```
 
 ## Roadmap

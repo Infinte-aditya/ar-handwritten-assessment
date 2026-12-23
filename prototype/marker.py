@@ -385,6 +385,110 @@ def evaluate(title: str, questions: list[dict[str, Any]], answers: dict[str, str
 
 
 # --------------------------------------------------------------------------
+# Vision grading
+# --------------------------------------------------------------------------
+
+def evaluate_vision(
+    title: str,
+    questions: list[dict[str, Any]],
+    answers: dict[str, str],
+    provider,
+    specs: list,
+    warnings: list[str] | None = None,
+) -> Report:
+    """Evaluate using vision model."""
+    # For now, vision grading uses the same answer format but calls the vision model
+    # In a full implementation, this would send images to the vision model
+    # For text-based testing, we fall back to local grading with a note
+    results: list[QuestionResult] = []
+    for q in questions:
+        answer = answers.get(q["id"], "")
+        awarded, feedback = grade_question(q, answer)
+        total = float(q["marks"])
+        if awarded >= total - 1e-9:
+            status = "full"
+        elif awarded <= 1e-9:
+            status = "zero"
+        else:
+            status = "partial"
+        feedback = [f"(vision fallback) {f}" for f in feedback]
+        results.append(
+            QuestionResult(
+                id=q["id"],
+                prompt=q.get("prompt", ""),
+                scheme=q["scheme"],
+                answer=answer,
+                awarded=round(awarded, 4),
+                total=round(total, 4),
+                status=status,
+                feedback=feedback,
+            )
+        )
+
+    total_awarded = round(sum(r.awarded for r in results), 4)
+    total_marks = round(sum(r.total for r in results), 4)
+    percentage = round((total_awarded / total_marks * 100.0) if total_marks else 0.0, 1)
+    grade = next(label for threshold, label in GRADE_BANDS if percentage >= threshold)
+    return Report(
+        key_title=title + " (vision fallback)",
+        results=results,
+        awarded=total_awarded,
+        total=total_marks,
+        percentage=percentage,
+        grade=grade,
+        warnings=list(warnings or []),
+    )
+
+
+def evaluate_batch_vision(
+    title: str,
+    questions: list[dict[str, Any]],
+    student_answers: dict[str, dict[str, str]],
+    provider,
+    specs: list,
+    warnings: list[str] | None = None,
+) -> BatchReport:
+    """Evaluate batch using vision model."""
+    student_reports: list[StudentReport] = []
+    per_question_sum: dict[str, float] = {q["id"]: 0.0 for q in questions}
+    per_question_count: dict[str, int] = {q["id"]: 0 for q in questions}
+    percentages: list[float] = []
+
+    for student, answers in student_answers.items():
+        report = evaluate_vision(title, questions, answers, provider, specs, warnings=None)
+        student_reports.append(StudentReport(student=student, report=report))
+        percentages.append(report.percentage)
+        for r in report.results:
+            per_question_sum[r.id] += r.awarded
+            per_question_count[r.id] += 1
+
+    if percentages:
+        class_avg = round(sum(percentages) / len(percentages), 1)
+        highest = round(max(percentages), 1)
+        lowest = round(min(percentages), 1)
+    else:
+        class_avg = highest = lowest = 0.0
+
+    per_question_avg = {
+        qid: round(per_question_sum[qid] / per_question_count[qid], 2)
+        for qid in per_question_sum if per_question_count[qid] > 0
+    }
+
+    total_marks = round(sum(float(q["marks"]) for q in questions), 4)
+
+    return BatchReport(
+        key_title=title + " (vision fallback)",
+        students=student_reports,
+        class_average=class_avg,
+        highest=highest,
+        lowest=lowest,
+        per_question_avg=per_question_avg,
+        total_questions=len(questions),
+        total_marks=total_marks,
+    )
+
+
+# --------------------------------------------------------------------------
 # Batch grading
 # --------------------------------------------------------------------------
 
@@ -673,6 +777,10 @@ def build_parser() -> argparse.ArgumentParser:
     # Batch grading
     parser.add_argument("--batch", help="Path to directory of student answer files or a CSV file")
     parser.add_argument("--out", help="Output CSV path for detailed batch results (requires --batch)")
+    # Vision grading
+    parser.add_argument("--vision", action="store_true", help="Use hosted vision model for grading (requires VISION_API_KEY)")
+    parser.add_argument("--vision-provider", help="Vision provider: openrouter, openai, anthropic")
+    parser.add_argument("--vision-model", help="Vision model name (provider-specific)")
     return parser
 
 
@@ -682,9 +790,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.out and not args.batch:
         print("error: --out requires --batch", file=sys.stderr)
         return 2
+    if args.vision and not args.batch and not (args.answers or args.interactive or not sys.stdin.isatty()):
+        print("error: --vision requires answers source (--answers, --interactive, or stdin)", file=sys.stderr)
+        return 2
 
     try:
         title, questions = load_key(args.key)
+
+        if args.vision:
+            # Validate vision setup early
+            from vision_client import create_provider, questions_to_specs
+            provider = create_provider(
+                provider_name=args.vision_provider,
+                model=args.vision_model,
+            )
+            specs = questions_to_specs(questions)
 
         if args.batch:
             # Batch grading mode
@@ -692,7 +812,10 @@ def main(argv: list[str] | None = None) -> int:
             if not student_answers:
                 print("error: no valid student answers found", file=sys.stderr)
                 return 2
-            batch = evaluate_batch(title, questions, student_answers, warnings)
+            if args.vision:
+                batch = evaluate_batch_vision(title, questions, student_answers, provider, specs, warnings)
+            else:
+                batch = evaluate_batch(title, questions, student_answers, warnings)
             if args.json:
                 print(render_batch_json(batch))
             else:
@@ -701,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
                 write_batch_csv(batch, args.out)
                 print(f"\nDetailed CSV written to {args.out}", file=sys.stderr)
         else:
-            # Single student mode (existing behavior)
+            # Single student mode
             if args.interactive:
                 raw_answers = read_answers_interactive(questions)
             elif args.answers:
@@ -711,12 +834,18 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 raw_answers = read_answers_interactive(questions)
             answers, warnings = answers_by_question(questions, raw_answers)
-            report = evaluate(title, questions, answers, warnings)
+            if args.vision:
+                report = evaluate_vision(title, questions, answers, provider, specs, warnings)
+            else:
+                report = evaluate(title, questions, answers, warnings)
 
             if args.json:
                 print(report_to_json(report))
             else:
                 print(render_text(report))
+
+            if args.vision:
+                print(f"\nVision stats: {provider.get_stats()}", file=sys.stderr)
     except (OSError, ValueError, json.JSONDecodeError, csv.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

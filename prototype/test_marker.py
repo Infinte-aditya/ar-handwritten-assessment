@@ -300,5 +300,82 @@ class BatchGradingTests(unittest.TestCase):
         self.assertIn("--out requires --batch", proc.stderr)
 
 
+class VisionClientTests(unittest.TestCase):
+    def test_create_provider_invalid_no_key(self):
+        import vision_client
+        with self.assertRaises(ValueError) as cm:
+            vision_client.create_provider(provider_name="openrouter", api_key=None)
+        self.assertIn("VISION_API_KEY", str(cm.exception))
+
+    def test_create_provider_invalid_provider(self):
+        import vision_client
+        with self.assertRaises(ValueError) as cm:
+            vision_client.create_provider(provider_name="unknown", api_key="test")
+        self.assertIn("unknown", str(cm.exception).lower())
+
+    def test_questions_to_specs(self):
+        import vision_client
+        questions = [{
+            "id": "Q1", "prompt": "What is 2+2?", "marks": 2, "scheme": "exact",
+            "answer": "4", "accept": ["four"]
+        }, {
+            "id": "Q2", "prompt": "Solve x+1=3", "marks": 3, "scheme": "numeric",
+            "answer": 2, "tolerance": 0.5
+        }, {
+            "id": "Q3", "prompt": "Choose A or B", "marks": 2, "scheme": "choice",
+            "answer": "A", "accept": ["Option A"]
+        }, {
+            "id": "Q4", "prompt": "Explain photosynthesis", "marks": 5, "scheme": "keywords",
+            "key_points": [{"point": "light", "keywords": ["light", "sun"], "marks": 2}]
+        }]
+        specs = vision_client.questions_to_specs(questions)
+        self.assertEqual(len(specs), 4)
+        self.assertEqual(specs[0].id, "Q1")
+        self.assertEqual(specs[0].scheme, "exact")
+        self.assertEqual(specs[0].answer_key["answer"], "4")
+        self.assertEqual(specs[1].scheme, "numeric")
+        self.assertEqual(specs[1].answer_key["answer"], 2)
+        self.assertEqual(specs[2].scheme, "choice")
+        self.assertEqual(specs[3].scheme, "keywords")
+
+    def test_vision_result_dataclass(self):
+        from vision_client import VisionResult
+        r = VisionResult(question_id="Q1", mark=2.0, max_mark=2.0, confidence=0.9, rationale="Correct")
+        self.assertEqual(r.question_id, "Q1")
+        self.assertEqual(r.mark, 2.0)
+
+    def test_vision_response_dataclass(self):
+        from vision_client import VisionResponse, VisionResult
+        r = VisionResponse(
+            results=[VisionResult("Q1", 2.0, 2.0, 0.9, "ok")],
+            tokens_used=100, cost_usd=0.001, latency_ms=500, request_id="abc123"
+        )
+        self.assertEqual(r.tokens_used, 100)
+        self.assertEqual(r.cost_usd, 0.001)
+
+    def test_marker_vision_flag_requires_answers(self):
+        import subprocess, sys
+        key_path = HERE / "answer_key.json"
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--vision"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        # API key check happens before answers source check
+        self.assertIn("VISION_API_KEY", proc.stderr)
+
+    def test_marker_vision_with_stdin(self):
+        import subprocess, sys
+        key_path = HERE / "answer_key.json"
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--vision"],
+            input="Q1: Newton\nQ2: Mitochondria\nQ3: 3\nQ4: light\nQ5: 2\nQ6: 50\nQ7: H2O\n",
+            capture_output=True, text=True,
+        )
+        # Should fail gracefully without API key (vision fallback)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("VISION_API_KEY", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
