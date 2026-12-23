@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import sys
@@ -61,6 +62,24 @@ class Report:
     percentage: float
     grade: str
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StudentReport:
+    student: str
+    report: Report
+
+
+@dataclass
+class BatchReport:
+    key_title: str
+    students: list[StudentReport]
+    class_average: float
+    highest: float
+    lowest: float
+    per_question_avg: dict[str, float]
+    total_questions: int
+    total_marks: float
 
 
 # --------------------------------------------------------------------------
@@ -366,6 +385,205 @@ def evaluate(title: str, questions: list[dict[str, Any]], answers: dict[str, str
 
 
 # --------------------------------------------------------------------------
+# Batch grading
+# --------------------------------------------------------------------------
+
+def load_batch_answers(path: str | Path, questions: list[dict[str, Any]]) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Load answers for multiple students from a directory or CSV file.
+    
+    Returns (student_answers, warnings) where student_answers maps
+    student name -> {question_id: answer}.
+    """
+    path = Path(path)
+    student_answers: dict[str, dict[str, str]] = {}
+    warnings: list[str] = []
+    qids = [q["id"] for q in questions]
+    qid_set = set(qids)
+
+    if path.is_dir():
+        # Directory of student answer files
+        files = sorted(path.glob("*"))
+        for f in files:
+            if f.suffix.lower() not in (".json", ".txt", ".csv"):
+                warnings.append(f"Skipping {f.name}: unsupported extension")
+                continue
+            student = f.stem
+            if student in student_answers:
+                warnings.append(f"Duplicate student name {student!r} from {f.name}")
+                continue
+            try:
+                raw = load_answers(f)
+                matched, w = answers_by_question(questions, raw)
+                student_answers[student] = matched
+                warnings.extend(w)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                warnings.append(f"Failed to load {f.name}: {exc}")
+    elif path.is_file() and path.suffix.lower() == ".csv":
+        # CSV with header: student, Q1, Q2, ...
+        with path.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames:
+                raise ValueError(f"CSV file {path} is empty or has no header")
+            if reader.fieldnames[0].strip().lower() not in ("student", "id", "name", "student_id"):
+                raise ValueError(f"CSV first column must be student name/id (got {reader.fieldnames[0]!r})")
+            student_col = reader.fieldnames[0]
+            question_cols = [c for c in reader.fieldnames[1:] if c.strip()]
+            missing_q = set(question_cols) - qid_set
+            if missing_q:
+                raise ValueError(f"CSV contains unknown question columns: {', '.join(sorted(missing_q))}")
+            extra_q = qid_set - set(question_cols)
+            if extra_q:
+                warnings.append(f"CSV missing columns for questions: {', '.join(sorted(extra_q))}")
+            for row_idx, row in enumerate(reader, start=1):
+                student = str(row.get(student_col, "")).strip()
+                if not student:
+                    warnings.append(f"Row {row_idx}: empty student name, skipping")
+                    continue
+                if student in student_answers:
+                    warnings.append(f"Row {row_idx}: duplicate student {student!r}, skipping")
+                    continue
+                answers = {}
+                for qid in qids:
+                    val = row.get(qid)
+                    if val is None:
+                        answers[qid] = ""
+                    else:
+                        answers[qid] = str(val).strip()
+                student_answers[student] = answers
+    else:
+        raise ValueError(f"Batch path {path} must be a directory or a .csv file")
+    return student_answers, warnings
+
+
+def evaluate_batch(
+    title: str,
+    questions: list[dict[str, Any]],
+    student_answers: dict[str, dict[str, str]],
+    warnings: list[str] | None = None,
+) -> BatchReport:
+    """Evaluate all students and compute class statistics."""
+    student_reports: list[StudentReport] = []
+    per_question_sum: dict[str, float] = {q["id"]: 0.0 for q in questions}
+    per_question_count: dict[str, int] = {q["id"]: 0 for q in questions}
+    percentages: list[float] = []
+
+    for student, answers in student_answers.items():
+        report = evaluate(title, questions, answers, warnings=None)
+        student_reports.append(StudentReport(student=student, report=report))
+        percentages.append(report.percentage)
+        for r in report.results:
+            per_question_sum[r.id] += r.awarded
+            per_question_count[r.id] += 1
+
+    if percentages:
+        class_avg = round(sum(percentages) / len(percentages), 1)
+        highest = round(max(percentages), 1)
+        lowest = round(min(percentages), 1)
+    else:
+        class_avg = highest = lowest = 0.0
+
+    per_question_avg = {
+        qid: round(per_question_sum[qid] / per_question_count[qid], 2)
+        for qid in per_question_sum if per_question_count[qid] > 0
+    }
+
+    total_marks = round(sum(float(q["marks"]) for q in questions), 4)
+
+    return BatchReport(
+        key_title=title,
+        students=student_reports,
+        class_average=class_avg,
+        highest=highest,
+        lowest=lowest,
+        per_question_avg=per_question_avg,
+        total_questions=len(questions),
+        total_marks=total_marks,
+    )
+
+
+def render_batch_text(batch: BatchReport) -> str:
+    lines: list[str] = []
+    rule = "=" * 64
+    lines.append(rule)
+    lines.append("AR-Assisted Assessment — batch grading report")
+    lines.append(f"Key: {batch.key_title} ({batch.total_questions} questions, {fmt_mark(batch.total_marks)} marks)")
+    lines.append(rule)
+
+    # Per-student summary
+    lines.append(f"\n{'Student':20s}  {'Awarded':>8s}  {'Total':>6s}  {'%':>6s}  {'Grade':>4s}")
+    lines.append("-" * 52)
+    for sr in batch.students:
+        r = sr.report
+        lines.append(f"{sr.student:20s}  {fmt_mark(r.awarded):>8s}  {fmt_mark(r.total):>6s}  {r.percentage:>5.1f}%  {r.grade:>4s}")
+
+    # Class summary
+    lines.append("-" * 52)
+    lines.append(f"\nClass summary:")
+    lines.append(f"  Students graded: {len(batch.students)}")
+    lines.append(f"  Average: {batch.class_average:.1f}%")
+    lines.append(f"  Highest: {batch.highest:.1f}%")
+    lines.append(f"  Lowest:  {batch.lowest:.1f}%")
+    lines.append(f"\nPer-question average marks:")
+    for qid, avg in batch.per_question_avg.items():
+        max_mark = next((float(q.total) for q in batch.students[0].report.results if q.id == qid), 0) if batch.students else 0
+        lines.append(f"  {qid}: {avg:.2f} / {fmt_mark(max_mark)}")
+
+    for w in batch.students[0].report.warnings if batch.students else []:
+        lines.append(f"WARNING: {w}")
+    return "\n".join(lines)
+
+
+def render_batch_json(batch: BatchReport) -> str:
+    data = {
+        "key_title": batch.key_title,
+        "class_average": batch.class_average,
+        "highest": batch.highest,
+        "lowest": batch.lowest,
+        "per_question_avg": batch.per_question_avg,
+        "total_questions": batch.total_questions,
+        "total_marks": batch.total_marks,
+        "students": [],
+    }
+    for sr in batch.students:
+        r = sr.report
+        data["students"].append({
+            "student": sr.student,
+            "awarded": r.awarded,
+            "total": r.total,
+            "percentage": r.percentage,
+            "grade": r.grade,
+            "questions": [
+                {"id": qr.id, "awarded": qr.awarded, "total": qr.total, "status": qr.status}
+                for qr in r.results
+            ],
+        })
+    return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def write_batch_csv(batch: BatchReport, out_path: str | Path) -> None:
+    """Write detailed per-student per-question marks to CSV."""
+    out_path = Path(out_path)
+    # Collect all question IDs in order
+    if not batch.students:
+        return
+    qids = [qr.id for qr in batch.students[0].report.results]
+
+    with out_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        # Header
+        header = ["student"] + qids + ["total_awarded", "total_marks", "percentage", "grade"]
+        writer.writerow(header)
+        # Rows
+        for sr in batch.students:
+            row = [sr.student]
+            for qid in qids:
+                mark = next((qr.awarded for qr in sr.report.results if qr.id == qid), 0.0)
+                row.append(fmt_mark(mark))
+            row.extend([fmt_mark(sr.report.awarded), fmt_mark(sr.report.total), f"{sr.report.percentage:.1f}", sr.report.grade])
+            writer.writerow(row)
+
+
+# --------------------------------------------------------------------------
 # Output
 # --------------------------------------------------------------------------
 
@@ -452,31 +670,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--interactive", action="store_true", help="Prompt for each answer in the terminal")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON")
+    # Batch grading
+    parser.add_argument("--batch", help="Path to directory of student answer files or a CSV file")
+    parser.add_argument("--out", help="Output CSV path for detailed batch results (requires --batch)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.out and not args.batch:
+        print("error: --out requires --batch", file=sys.stderr)
+        return 2
+
     try:
         title, questions = load_key(args.key)
-        if args.interactive:
-            raw_answers = read_answers_interactive(questions)
-        elif args.answers:
-            raw_answers = load_answers(args.answers)
-        elif not sys.stdin.isatty():
-            raw_answers = read_answers_stdin()
+
+        if args.batch:
+            # Batch grading mode
+            student_answers, warnings = load_batch_answers(args.batch, questions)
+            if not student_answers:
+                print("error: no valid student answers found", file=sys.stderr)
+                return 2
+            batch = evaluate_batch(title, questions, student_answers, warnings)
+            if args.json:
+                print(render_batch_json(batch))
+            else:
+                print(render_batch_text(batch))
+            if args.out:
+                write_batch_csv(batch, args.out)
+                print(f"\nDetailed CSV written to {args.out}", file=sys.stderr)
         else:
-            raw_answers = read_answers_interactive(questions)
-        answers, warnings = answers_by_question(questions, raw_answers)
-        report = evaluate(title, questions, answers, warnings)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+            # Single student mode (existing behavior)
+            if args.interactive:
+                raw_answers = read_answers_interactive(questions)
+            elif args.answers:
+                raw_answers = load_answers(args.answers)
+            elif not sys.stdin.isatty():
+                raw_answers = read_answers_stdin()
+            else:
+                raw_answers = read_answers_interactive(questions)
+            answers, warnings = answers_by_question(questions, raw_answers)
+            report = evaluate(title, questions, answers, warnings)
+
+            if args.json:
+                print(report_to_json(report))
+            else:
+                print(render_text(report))
+    except (OSError, ValueError, json.JSONDecodeError, csv.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if args.json:
-        print(report_to_json(report))
-    else:
-        print(render_text(report))
     return 0
 
 

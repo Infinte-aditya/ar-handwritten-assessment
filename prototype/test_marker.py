@@ -159,5 +159,146 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(data["results"][0]["status"], "full")
 
 
+class BatchGradingTests(unittest.TestCase):
+    def setUp(self):
+        self.title, self.questions = marker.load_key(HERE / "answer_key.json")
+
+    def test_load_batch_from_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Student 1
+            (tmp_path / "alice.json").write_text(
+                json.dumps({"Q1": "Newton", "Q2": "Mitochondria", "Q3": "3", "Q4": "light water co2 glucose oxygen", "Q5": "2", "Q6": "50", "Q7": "H2O"}),
+                encoding="utf-8"
+            )
+            # Student 2
+            (tmp_path / "bob.txt").write_text(
+                "Q1: N\nQ2: B\nQ3: 2\nQ4: photosynthesis only\nQ5: 1\nQ6: 50.5\nQ7: H2O\n",
+                encoding="utf-8"
+            )
+            # Invalid file (should be skipped with warning)
+            (tmp_path / "bad.pdf").write_text("not an answer file", encoding="utf-8")
+
+            student_answers, warnings = marker.load_batch_answers(tmp_path, self.questions)
+            self.assertEqual(set(student_answers.keys()), {"alice", "bob"})
+            self.assertEqual(student_answers["alice"]["Q1"], "Newton")
+            self.assertEqual(student_answers["bob"]["Q3"], "2")
+            self.assertTrue(any("bad.pdf" in w for w in warnings))
+
+    def test_load_batch_from_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "class.csv"
+            csv_path.write_text(
+                "student,Q1,Q2,Q3,Q4,Q5,Q6,Q7\n"
+                'Alice,Newton,Mitochondria,3,"light water co2 glucose oxygen",2,50,H2O\n'
+                "Bob,N,B,2,photosynthesis only,1,50.5,H2O\n",
+                encoding="utf-8"
+            )
+            student_answers, warnings = marker.load_batch_answers(csv_path, self.questions)
+            self.assertEqual(set(student_answers.keys()), {"Alice", "Bob"})
+            self.assertEqual(student_answers["Alice"]["Q1"], "Newton")
+            self.assertEqual(student_answers["Bob"]["Q5"], "1")
+
+    def test_csv_missing_question_column_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "class.csv"
+            csv_path.write_text("student,Q1,Q2\nAlice,Newton,Mitochondria\n", encoding="utf-8")
+            student_answers, warnings = marker.load_batch_answers(csv_path, self.questions)
+            self.assertTrue(any("missing columns" in w.lower() for w in warnings))
+
+    def test_csv_unknown_question_column_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "class.csv"
+            csv_path.write_text("student,Q1,Q99\nAlice,Newton,X\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as cm:
+                marker.load_batch_answers(csv_path, self.questions)
+            self.assertIn("Q99", str(cm.exception))
+
+    def test_csv_duplicate_student_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "class.csv"
+            csv_path.write_text(
+                "student,Q1\nAlice,Newton\nAlice,N\n",
+                encoding="utf-8"
+            )
+            student_answers, warnings = marker.load_batch_answers(csv_path, self.questions)
+            self.assertEqual(len(student_answers), 1)
+            self.assertTrue(any("duplicate" in w.lower() for w in warnings))
+
+    def test_evaluate_batch_computes_statistics(self):
+        student_answers = {
+            "Alice": {"Q1": "Newton", "Q2": "Mitochondria", "Q3": "3", "Q4": "light water co2 glucose oxygen", "Q5": "2", "Q6": "50", "Q7": "H2O"},
+            "Bob": {"Q1": "N", "Q2": "B", "Q3": "2", "Q4": "photosynthesis only", "Q5": "1", "Q6": "50.5", "Q7": "H2O"},
+            "Charlie": {"Q1": "Newton", "Q2": "C", "Q3": "4", "Q4": "sunlight releases o2", "Q5": "1", "Q6": "48", "Q7": "Water"},
+        }
+        batch = marker.evaluate_batch(self.title, self.questions, student_answers)
+        self.assertEqual(len(batch.students), 3)
+        # Alice: 20/20 = 100%, Bob: 10/20 = 50%, Charlie: 4/20 = 20%
+        self.assertAlmostEqual(batch.class_average, (100.0 + 50.0 + 20.0) / 3, places=1)
+        self.assertEqual(batch.highest, 100.0)
+        self.assertEqual(batch.lowest, 20.0)
+        self.assertIn("Q1", batch.per_question_avg)
+        self.assertEqual(batch.total_questions, 7)
+
+    def test_batch_cli_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "alice.json").write_text(
+                json.dumps({"Q1": "Newton", "Q2": "Mitochondria", "Q3": "3"}),
+                encoding="utf-8"
+            )
+            key_path = HERE / "answer_key.json"
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--batch", str(tmp_path), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(len(data["students"]), 1)
+            self.assertEqual(data["students"][0]["student"], "alice")
+            # Only Q1, Q2, Q3 answered correctly out of 7 questions (20 marks total)
+            self.assertEqual(data["class_average"], 35.0)
+
+    def test_batch_cli_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "class.csv"
+            csv_path.write_text("student,Q1,Q2\nAlice,Newton,Mitochondria\nBob,N,B\n", encoding="utf-8")
+            key_path = HERE / "answer_key.json"
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--batch", str(csv_path), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(len(data["students"]), 2)
+            self.assertEqual(data["students"][0]["student"], "Alice")
+
+    def test_batch_cli_out_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "class.csv"
+            csv_path.write_text("student,Q1\nAlice,Newton\nBob,N\n", encoding="utf-8")
+            out_path = tmp_path / "out.csv"
+            key_path = HERE / "answer_key.json"
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--batch", str(csv_path), "--out", str(out_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(out_path.exists())
+            content = out_path.read_text(encoding="utf-8")
+            self.assertIn("Alice", content)
+            self.assertIn("Bob", content)
+            self.assertIn("Q1", content)
+            self.assertIn("total_awarded", content)
+
+    def test_batch_out_requires_batch(self):
+        key_path = HERE / "answer_key.json"
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "marker.py"), "--key", str(key_path), "--out", "out.csv"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--out requires --batch", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

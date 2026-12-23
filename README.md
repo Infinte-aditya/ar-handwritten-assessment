@@ -63,6 +63,26 @@ python3 prototype/marker.py --key prototype/answer_key.json --json < answers.txt
 python3 -m unittest discover -s prototype -p 'test_*.py'
 ```
 
+### Batch grading
+
+Grade a whole class at once from a CSV file or a directory of student answer files.
+
+```bash
+# From a CSV (first column = student name, remaining = question IDs)
+python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv
+
+# With JSON output
+python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --json
+
+# Export detailed per-question marks to CSV
+python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --out results.csv
+
+# From a directory of answer files (one file per student, .json or .txt)
+python3 prototype/marker.py --key prototype/answer_key.json --batch /path/to/answers_dir
+```
+
+Output includes per-student summary, class average/highest/lowest, and per-question average marks.
+
 **Answer key format** — JSON with `title` and a `questions` list. Each question has `id`, `prompt`, `marks` and `scheme`:
 
 | Scheme | Extra fields | How it marks |
@@ -81,12 +101,14 @@ ar-handwritten-assessment/
 ├── README.md
 ├── docs/
 │   ├── PROJECT_SUMMARY.md      # problem, timeline, success metrics
-│   └── TECHNICAL_BUILD_GUIDE.md # build note (still references the earlier Ollama setup)
+│   ├── TECHNICAL_BUILD_GUIDE.md # build note (still references the earlier Ollama setup)
+│   └── FEATURES.md             # project feature roadmap
 └── prototype/
     ├── marker.py               # terminal marker CLI (stdlib Python only)
     ├── answer_key.json         # sample key showing all four marking schemes
     ├── answers.json            # sample student answers
-    └── test_marker.py          # unit + CLI tests
+    ├── class_answers.csv       # sample batch grading input (5 students)
+    └── test_marker.py          # unit + CLI tests (23 tests)
 ```
 
 ## Roadmap
