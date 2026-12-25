@@ -37,7 +37,7 @@
       "scheme": "numeric",
       "answer": 3,
       "tolerance": 0,
-      "answer_lines": 2
+      "answer_lines": 4
     },
     {
       "id": "Q4",
@@ -107,7 +107,7 @@
       "scheme": "numeric",
       "answer": 50,
       "tolerance": 0.5,
-      "answer_lines": 2
+      "answer_lines": 4
     },
     {
       "id": "Q7",
