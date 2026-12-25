@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scriptmark"
+version = "0.2.0"
+description = "AI-assisted marking of handwritten exam scripts with teacher review"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.10",
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+    "pillow>=11.0",
+    "httpx>=0.28",
+    "pyyaml>=6.0",
+    "flet>=1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+scriptmark = "scriptmark.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/scriptmark"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers -p no:flet.pytest_plugin"
+markers = [
+    "live: calls a real model API (skipped unless SCRIPTMARK_LIVE_TESTS=1)",
+]
+
+[tool.coverage.run]
+source = ["scriptmark"]
+omit = ["src/scriptmark/ui/views/*", "src/scriptmark/ui/app.py"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["scriptmark"]
+mypy_path = "src"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
