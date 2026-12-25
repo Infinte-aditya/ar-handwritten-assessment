@@ -207,12 +207,12 @@ def feedback_html(result: ScriptResult, key: AnswerKey) -> str:
 def _read_image(path: str | Path) -> np.ndarray | None:
     """Decode an image; works for non-ASCII paths on Windows (``cv2.imread`` does not)."""
     try:
-        data = np.fromfile(str(path), np.uint8)
+        raw = Path(path).read_bytes()
     except OSError:
         return None
-    if data.size == 0:
+    if not raw:
         return None
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
 
 
 def annotated_pages_numbered(result: ScriptResult, key: AnswerKey) -> list[tuple[int, bytes]]:

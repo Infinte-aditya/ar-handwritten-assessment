@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from pathlib import Path
@@ -195,7 +196,7 @@ def test_scan_paths_stored_relative_and_survive_move(tmp_path: Path) -> None:
     key = make_key()
     a = s.create_assessment(key)
     res = s.add_script(a.assessment_id, make_result(key, [1, 1]), page_images=[b"img"])
-    with sqlite3.connect(s.path) as c:
+    with contextlib.closing(sqlite3.connect(s.path)) as c:
         raw = c.execute("SELECT result_json FROM scripts").fetchone()[0]
     assert str(tmp_path) not in raw and "scans/" in raw
     (tmp_path / "one").rename(tmp_path / "two")
@@ -217,7 +218,7 @@ def test_audit_is_append_only(store: SessionStore) -> None:
     key = make_key()
     a = store.create_assessment(key)
     store.add_script(a.assessment_id, make_result(key, [1, 1]))
-    with sqlite3.connect(store.path) as c:
+    with contextlib.closing(sqlite3.connect(store.path)) as c:
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             c.execute("UPDATE audit SET actor='x'")
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
@@ -228,14 +229,14 @@ def test_migration_is_atomic_and_idempotent(tmp_path: Path) -> None:
     p = tmp_path / "m.sqlite"
     SessionStore(p)
     SessionStore(p)  # re-open runs nothing, does not fail
-    with sqlite3.connect(p) as c:
+    with contextlib.closing(sqlite3.connect(p)) as c, c:
         assert c.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
         # simulate a v1 database that crashed before the bump: tables present, version 1
         c.execute("UPDATE schema_version SET version=1")
         c.execute("DROP TRIGGER audit_no_update")
         c.execute("DROP TRIGGER audit_no_delete")
     SessionStore(p)
-    with sqlite3.connect(p) as c:
+    with contextlib.closing(sqlite3.connect(p)) as c:
         assert c.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0] == 2
 

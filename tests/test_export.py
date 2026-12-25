@@ -68,7 +68,9 @@ def test_html_escapes_student_text() -> None:
 
 
 def _page(path: Path) -> None:
-    cv2.imwrite(str(path), np.full((100, 100, 3), 255, np.uint8))
+    ok, buf = cv2.imencode(".png", np.full((100, 100, 3), 255, np.uint8))
+    assert ok
+    path.write_bytes(buf.tobytes())
 
 
 def test_annotated_pages(tmp_path: Path) -> None:
