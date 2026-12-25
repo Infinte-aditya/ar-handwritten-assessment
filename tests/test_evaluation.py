@@ -65,3 +65,24 @@ def test_evaluate_missing_script_skipped() -> None:
     golden = [ev.GoldenItem(script="zz", pages=[], transcriptions={"1": "x"}, teacher_marks={"1": 1})]
     rep = ev.evaluate_results(golden, {"a": make_result(key, [1])})
     assert rep.n_answers == 0
+    assert rep.missing_scripts == ["zz"]
+    assert "zz" in ev.render_markdown(rep)
+
+
+def test_golden_item_is_strict() -> None:
+    with pytest.raises(ValueError):
+        ev.GoldenItem.model_validate({"script": "s", "teacher_mark": {"1": 1}})
+
+
+def test_per_question_qwk() -> None:
+    key = make_key((2.0, 4.0))
+    golden = [ev.GoldenItem(script=f"s{i}", teacher_marks={"1": float(i % 3), "2": float(i)}) for i in range(4)]
+    results = {f"s{i}": make_result(key, [float(i % 3), 4 - i]) for i in range(4)}
+    rep = ev.evaluate_results(golden, results)
+    assert set(rep.qwk_per_question) == {"1", "2"}
+    assert rep.qwk_per_question["1"] == pytest.approx(1.0)
+    assert rep.qwk_per_question["2"] < 1.0
+
+
+def test_cer_non_latin_is_not_zero() -> None:
+    assert ev.cer("नमस्ते", "धन्यवाद") > 0.0

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from scriptmark.models import ScriptResult
 from scriptmark.rules import canonical
@@ -15,6 +15,8 @@ WRONG_BY = 0.5
 
 
 class GoldenItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     script: str
     pages: list[str] = Field(default_factory=list)
     transcriptions: dict[str, str] = Field(default_factory=dict)
@@ -90,6 +92,8 @@ class EvalReport(BaseModel):
     within_half_mark: float = 0.0
     mae: float = 0.0
     qwk: float = 1.0
+    qwk_per_question: dict[str, float] = Field(default_factory=dict)
+    missing_scripts: list[str] = Field(default_factory=list)
     flagged_rate: float = 0.0
     flagged_precision: float = 0.0
     total_cost_usd: float = 0.0
@@ -101,11 +105,13 @@ def evaluate_results(golden: list[GoldenItem], results: dict[str, ScriptResult])
     """Compare *suggested* marks and transcriptions with the golden set (overrides are ignored)."""
     rows: list[EvalRow] = []
     scripts = 0
+    missing: list[str] = []
     cost = 0.0
     latency: list[float] = []
     for item in golden:
         res = results.get(item.script)
         if res is None:
+            missing.append(item.script)
             continue
         scripts += 1
         cost += res.usage.cost_usd
@@ -126,7 +132,7 @@ def evaluate_results(golden: list[GoldenItem], results: dict[str, ScriptResult])
                 )
             )
     n = len(rows)
-    rep = EvalReport(n_scripts=scripts, n_answers=n, total_cost_usd=round(cost, 8), rows=rows)
+    rep = EvalReport(n_scripts=scripts, n_answers=n, total_cost_usd=round(cost, 8), rows=rows, missing_scripts=missing)
     rep.mean_latency_ms = sum(latency) / len(latency) if latency else 0.0
     if not n:
         return rep
@@ -139,6 +145,9 @@ def evaluate_results(golden: list[GoldenItem], results: dict[str, ScriptResult])
     rep.within_half_mark = sum(d <= WRONG_BY + 1e-9 for d in diff) / n
     rep.mae = sum(diff) / n
     rep.qwk = qwk(sug, tea)
+    for qid in sorted({r.question_id for r in rows}):
+        qrows = [r for r in rows if r.question_id == qid]
+        rep.qwk_per_question[qid] = qwk([r.suggested for r in qrows], [r.teacher for r in qrows])
     rep.flagged_rate = len(flagged) / n
     rep.flagged_precision = (
         sum(abs(r.suggested - r.teacher) > WRONG_BY + 1e-9 for r in flagged) / len(flagged) if flagged else 0.0
@@ -157,6 +166,8 @@ def render_markdown(report: EvalReport) -> str:
         f"- Within 0.5 mark: {report.within_half_mark:.1%}",
         f"- MAE: {report.mae:.3f}",
         f"- QWK: {report.qwk:.3f}",
+        *[f"  - QWK {q}: {v:.3f}" for q, v in report.qwk_per_question.items()],
+        *([f"- Missing scripts (no result): {', '.join(report.missing_scripts)}"] if report.missing_scripts else []),
         f"- Flagged for review: {report.flagged_rate:.1%} (precision {report.flagged_precision:.1%})",
         f"- Total cost: ${report.total_cost_usd:.4f}, mean latency: {report.mean_latency_ms:.0f} ms",
         "",

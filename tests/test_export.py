@@ -27,7 +27,7 @@ def test_csv(tmp_path: Path) -> None:
     export.write_class_csv(rs, key, p)
     rows = list(csv.reader(p.open(encoding="utf-8-sig")))
     assert rows[0] == [
-        "student", "script_id", "Q1", "Q2", "total", "max", "percentage", "grade", "needs_review", "approved",
+        "student", "script_id", "1", "2", "total", "max", "percentage", "grade", "needs_review", "approved",
         "suggested_total",
     ]  # fmt: skip
     assert rows[1][0] == "Ann" and rows[1][4] == "5" and rows[1][6] == "100.0" and rows[1][7] == "A+"
@@ -47,8 +47,9 @@ def test_summary_math() -> None:
     q1 = s["per_question"]["1"]
     assert q1["mean_mark"] == pytest.approx((2 + 2 + 0) / 3)
     assert q1["pct_full_marks"] == pytest.approx(2 / 3)
-    # agreement: q1: ann kept, bob changed(1->2), c kept; q2: all kept -> 5/6
-    assert s["model_agreement"] == pytest.approx(5 / 6)
+    # only reviewed questions count: bob's q1 (approved + changed 1->2)
+    assert s["reviewed_questions"] == 1
+    assert s["model_agreement"] == 0.0
     assert s["total_cost_usd"] == pytest.approx(0.25)
 
 
@@ -96,3 +97,54 @@ def test_bundle(tmp_path: Path) -> None:
     names = sorted(p.name for p in (out / "feedback").iterdir())
     assert "A_b_c.html" in names and f"Script_{r2.script_id}.html" in names
     assert [p.name for p in (out / "annotated").iterdir()] == ["A_b_c_p1.png"]
+
+
+def test_agreement_is_zero_reviewed_before_review() -> None:
+    key = make_key()
+    s = export.class_summary([make_result(key, [1, 1])], key)
+    assert s["reviewed_questions"] == 0 and s["model_agreement"] == 0.0
+    kept = make_result(key, [1, 1], overrides={"1": Override(approved=True), "2": Override(awarded=1.0)})
+    s = export.class_summary([kept], key)
+    assert s["reviewed_questions"] == 2 and s["model_agreement"] == 1.0
+
+
+def test_csv_columns_use_question_ids_as_is(tmp_path: Path) -> None:
+    from scriptmark.models import AnswerKey, ExactQuestion
+
+    key = AnswerKey(title="T", questions=[ExactQuestion(id="Q1", prompt="p", marks=1, answer="x")])
+    p = tmp_path / "c.csv"
+    export.write_class_csv([make_result(key, [1])], key, p)
+    assert next(csv.reader(p.open(encoding="utf-8-sig")))[2] == "Q1"
+
+
+def test_annotated_pages_unicode_path(tmp_path: Path) -> None:
+    key = make_key()
+    d = tmp_path / "José_Müller_हिन्दी"
+    d.mkdir()
+    p0 = d / "pägé.png"
+    _page(p0)
+    r = make_result(key, [2, 0], pages=[str(p0)], bboxes={"1": BBox(x=0.1, y=0.2, w=0.5, h=0.3)})
+    assert len(export.annotated_pages(r, key)) == 1
+    assert [n for n, _ in export.annotated_pages_numbered(r, key)] == [1]
+
+
+def test_annotated_numbers_skip_unreadable(tmp_path: Path) -> None:
+    key = make_key()
+    p0, p1 = tmp_path / "a.png", tmp_path / "b.png"
+    p0.write_bytes(b"not an image")
+    _page(p1)
+    r = make_result(key, [2, 0], pages=[str(p0), str(p1)])
+    assert [n for n, _ in export.annotated_pages_numbered(r, key)] == [2]
+
+
+def test_bbox_is_normalised_to_stored_page_image(tmp_path: Path) -> None:
+    """Overlay contract (T5-I5): the engine stores boxes relative to the stored page image."""
+    key = make_key((2.0,))
+    p0 = tmp_path / "photo.png"
+    cv2.imwrite(str(p0), np.full((200, 400, 3), 255, np.uint8))  # h=200, w=400
+    r = make_result(key, [2], pages=[str(p0)], bboxes={"1": BBox(x=0.25, y=0.5, w=0.5, h=0.25)})
+    ((_, png),) = export.annotated_pages_numbered(r, key)
+    diff = np.any(cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR) != 255, axis=2)
+    # expected pixel rect: x 100..300, y 100..150
+    assert diff[105:145, 105:295].any()
+    assert not diff[:60, :].any() and not diff[:, :60].any() and not diff[:, 340:].any()

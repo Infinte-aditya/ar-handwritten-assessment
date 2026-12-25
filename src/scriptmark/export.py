@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from scriptmark.imaging.overlay import OverlayItem, draw_overlay, to_png_bytes
 from scriptmark.models import AnswerKey, ScriptResult, status_for
@@ -48,7 +49,7 @@ def class_rows(results: Sequence[ScriptResult], key: AnswerKey) -> list[dict[str
     for r in results:
         row: dict[str, Any] = {"student": display_name(r), "script_id": r.script_id}
         for q in key.questions:
-            row[f"Q{q.id}"] = r.final_mark(q.id) if any(g.question_id == q.id for g in r.grades) else ""
+            row[q.id] = r.final_mark(q.id) if any(g.question_id == q.id for g in r.grades) else ""
         row.update(
             total=r.final_total,
             max=r.max_total,
@@ -64,7 +65,7 @@ def class_rows(results: Sequence[ScriptResult], key: AnswerKey) -> list[dict[str
 
 def write_class_csv(results: Sequence[ScriptResult], key: AnswerKey, path: Path | str) -> None:
     rows = class_rows(results, key)
-    fields = ["student", "script_id", *[f"Q{q.id}" for q in key.questions]]
+    fields = ["student", "script_id", *[q.id for q in key.questions]]
     fields += ["total", "max", "percentage", "grade", "needs_review", "approved", "suggested_total"]
     with Path(path).open("w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
@@ -90,6 +91,7 @@ def class_summary(results: Sequence[ScriptResult], key: AnswerKey) -> dict[str, 
         "pass_rate": 0.0,
         "per_question": {},
         "model_agreement": 0.0,
+        "reviewed_questions": 0,
         "total_cost_usd": 0.0,
     }
     if not n:
@@ -103,7 +105,7 @@ def class_summary(results: Sequence[ScriptResult], key: AnswerKey) -> dict[str, 
         pass_rate=sum(p >= PASS_PERCENT for p in pcts) / n,
         total_cost_usd=round(sum(r.usage.cost_usd for r in results), 8),
     )
-    kept = total = 0
+    kept = reviewed = 0
     for q in key.questions:
         marks = [r.final_mark(q.id) for r in results if any(g.question_id == q.id for g in r.grades)]
         if marks:
@@ -114,9 +116,13 @@ def class_summary(results: Sequence[ScriptResult], key: AnswerKey) -> dict[str, 
             }
     for r in results:
         for g in r.grades:
-            total += 1
+            ov = r.overrides.get(g.question_id)
+            if ov is None or not (ov.approved or ov.awarded is not None):
+                continue  # only questions a teacher has looked at say anything about agreement
+            reviewed += 1
             kept += abs(r.final_mark(g.question_id) - g.awarded) < 1e-9
-    summary["model_agreement"] = kept / total if total else 0.0
+    summary["reviewed_questions"] = reviewed
+    summary["model_agreement"] = kept / reviewed if reviewed else 0.0
     return summary
 
 
@@ -189,8 +195,24 @@ def feedback_html(result: ScriptResult, key: AnswerKey) -> str:
 # --------------------------------------------------------------------------
 
 
-def annotated_pages(result: ScriptResult, key: AnswerKey) -> list[bytes]:
-    """PNG per readable page with mark overlays; missing/unreadable page files are skipped."""
+def _read_image(path: str | Path) -> np.ndarray | None:
+    """Decode an image; works for non-ASCII paths on Windows (``cv2.imread`` does not)."""
+    try:
+        data = np.fromfile(str(path), np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def annotated_pages_numbered(result: ScriptResult, key: AnswerKey) -> list[tuple[int, bytes]]:
+    """``(1-based page number, PNG)`` for each readable page with mark overlays.
+
+    Contract: ``transcription.bbox`` is normalised to the *stored* page image (the engine projects
+    template boxes onto the original photo), so boxes are drawn without any further transform.
+    Missing or unreadable page files are skipped.
+    """
     del key  # marks come from the result itself
     items: list[OverlayItem] = []
     for g in result.grades:
@@ -202,24 +224,18 @@ def annotated_pages(result: ScriptResult, key: AnswerKey) -> list[bytes]:
             "review" if g.needs_review and not result.is_approved(g.question_id) else status_for(final, g.max_marks)
         )
         items.append(OverlayItem(bbox=bbox, label=f"{_fmt(final)}/{_fmt(g.max_marks)}", status=status))
-    out: list[bytes] = []
+    out: list[tuple[int, bytes]] = []
     for n, path in enumerate(result.pages):
-        if not Path(path).is_file():
-            continue
-        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        img = _read_image(path)
         if img is None:
             continue
-        out.append(to_png_bytes(draw_overlay(img, items, page=n)))
+        out.append((n + 1, to_png_bytes(draw_overlay(img, items, page=n))))
     return out
 
 
-def _page_numbers(result: ScriptResult) -> list[int]:
-    """1-based numbers of the pages that :func:`annotated_pages` renders."""
-    return [
-        n + 1
-        for n, p in enumerate(result.pages)
-        if Path(p).is_file() and cv2.imread(str(p), cv2.IMREAD_COLOR) is not None
-    ]
+def annotated_pages(result: ScriptResult, key: AnswerKey) -> list[bytes]:
+    """PNG per readable page with mark overlays (see :func:`annotated_pages_numbered`)."""
+    return [png for _, png in annotated_pages_numbered(result, key)]
 
 
 def export_bundle(results: Sequence[ScriptResult], key: AnswerKey, out_dir: Path | str) -> Path:
@@ -235,6 +251,6 @@ def export_bundle(results: Sequence[ScriptResult], key: AnswerKey, out_dir: Path
             stem = f"{stem}_{r.script_id}"
         used.add(stem.casefold())
         (out / "feedback" / f"{stem}.html").write_text(feedback_html(r, key), encoding="utf-8")
-        for num, png in zip(_page_numbers(r), annotated_pages(r, key), strict=True):
+        for num, png in annotated_pages_numbered(r, key):
             (out / "annotated" / f"{stem}_p{num}.png").write_bytes(png)
     return out
