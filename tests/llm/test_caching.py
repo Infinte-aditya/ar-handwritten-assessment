@@ -94,3 +94,39 @@ def test_read_mode_does_not_write(tmp_path: Path) -> None:
 def test_name_and_model_from_inner(tmp_path: Path) -> None:
     p = CachingProvider(FakeProvider(), tmp_path)
     assert (p.name, p.model) == ("fake", "fake-1")
+
+
+def keyed(text: str, rk: str | None, *, schema: str = "out") -> LLMRequest:
+    meta = {"replay_key": rk} if rk else {}
+    return LLMRequest(system="s", parts=(TextPart(text),), schema_name=schema, json_schema={}, metadata=meta)
+
+
+def test_replay_key_survives_changed_content(tmp_path: Path) -> None:
+    inner = FakeProvider()
+    CachingProvider(inner, tmp_path, mode="write").complete_json(keyed("jpeg-bytes-A", "rk1"))
+    replay = CachingProvider(None, tmp_path, mode="replay")
+    assert replay.complete_json(keyed("jpeg-bytes-B", "rk1")).data == {"n": 1}
+    with pytest.raises(ProviderError):
+        replay.complete_json(keyed("jpeg-bytes-B", "rk2"))
+    with pytest.raises(ProviderError):
+        replay.complete_json(keyed("jpeg-bytes-B", "rk1", schema="other"))
+
+
+def test_write_mode_never_reads(tmp_path: Path) -> None:
+    a, b = FakeProvider(), FakeProvider()
+    CachingProvider(a, tmp_path, mode="write").complete_json(req())
+    resp = CachingProvider(b, tmp_path, mode="write").complete_json(req())
+    assert b.calls == 1 and resp.cached is False
+
+
+def test_invalidate_evicts_and_propagates(tmp_path: Path) -> None:
+    inner = FakeProvider()
+    inner_cache = CachingProvider(inner, tmp_path / "in")
+    outer = CachingProvider(inner_cache, tmp_path / "out", mode="write")
+    outer.complete_json(req())
+    outer.invalidate(req())
+    outer.invalidate(req())  # idempotent
+    assert not list((tmp_path / "out").glob("*.json"))
+    assert not list((tmp_path / "in").glob("*.json"))
+    inner_cache.complete_json(req())
+    assert inner.calls == 2

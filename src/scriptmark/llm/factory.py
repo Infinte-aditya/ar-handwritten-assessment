@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 from scriptmark.config import KEY_ENV_VARS, Settings
@@ -50,8 +51,9 @@ def build_provider(settings: Settings) -> Provider:
             raise ProviderError("replay provider needs a recordings directory: set SCRIPTMARK_REPLAY_DIR")
         return CachingProvider(None, settings.replay_dir, mode="replay")
     real = _build_real(settings)
-    cache = settings.cache_dir / _safe(settings.provider) / _safe(settings.resolved_model())
+    url_hash = hashlib.sha256((settings.resolved_base_url() or "").encode()).hexdigest()[:8]
+    cache = settings.cache_dir / _safe(settings.provider) / f"{_safe(settings.resolved_model())}-{url_hash}"
     provider: Provider = CachingProvider(real, cache)
     if settings.record and settings.replay_dir is not None:
-        provider = CachingProvider(provider, settings.replay_dir)
+        provider = CachingProvider(provider, settings.replay_dir, mode="write")
     return provider

@@ -205,3 +205,71 @@ def test_malformed_body_is_format_error() -> None:
 def test_repr_hides_key() -> None:
     p = make(lambda r: httpx.Response(200, json=OK_BODY))
     assert "sk-secret" not in repr(p)
+
+
+def test_length_finish_reason_is_format_error() -> None:
+    from scriptmark.llm.base import ResponseFormatError
+
+    body = {"choices": [{"finish_reason": "length", "message": {"content": '{"answer": "4'}}]}
+    with pytest.raises(ResponseFormatError, match="cut off"):
+        make(lambda r: httpx.Response(200, json=body)).complete_json(request())
+
+
+def test_required_keys_passed_to_parser() -> None:
+    body = {"choices": [{"message": {"content": '{"answer": "a"} {"other": 1}'}}]}
+    assert make(lambda r: httpx.Response(200, json=body)).complete_json(request()).data == {"answer": "a"}
+
+
+@pytest.mark.parametrize("key", ["sk-secret\u201c123", "sk bad", "sk-ba\nd", "", "sk-\u00e9"])
+def test_invalid_api_key_rejected_without_leak(key: str) -> None:
+    with pytest.raises(ProviderError) as ei:
+        OpenAICompatProvider(api_key=key, model="m", base_url="https://x.test/v1")
+    assert "secret" not in repr(ei.value) and "sk-" not in str(ei.value)
+    assert "re-copy" in str(ei.value) or "empty" in str(ei.value)
+
+
+def test_api_key_is_stripped() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, json=OK_BODY)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    OpenAICompatProvider(api_key="  sk-x \n", model="m", base_url="https://x.test/v1", client=client).complete_json(
+        request()
+    )
+    assert seen[0].headers["authorization"] == "Bearer sk-x"
+
+
+def test_transport_encoding_error_is_provider_error_without_key() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer sk-secret'")
+
+    with pytest.raises(ProviderError) as ei:
+        make(handler).complete_json(request())
+    assert not isinstance(ei.value, RetryableProviderError)
+    assert "sk-secret" not in repr(ei.value)
+
+
+def test_max_attempts_default_and_alias() -> None:
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(503, text="down")
+
+    with pytest.raises(RetryableProviderError):
+        make(handler).complete_json(request())
+    assert calls["n"] == 4
+    calls["n"] = 0
+    with pytest.raises(RetryableProviderError):
+        make(handler, max_attempts=2).complete_json(request())
+    assert calls["n"] == 2
+
+
+def test_429_uses_longer_backoff() -> None:
+    sleeps: list[float] = []
+    with pytest.raises(RetryableProviderError):
+        make(lambda r: httpx.Response(429, text="slow"), sleeps, max_attempts=3).complete_json(request())
+    assert sleeps[0] >= 2.0 and sleeps[1] >= 4.0

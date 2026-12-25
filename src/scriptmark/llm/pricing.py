@@ -13,5 +13,11 @@ _PRICES: dict[str, tuple[float, float]] = {
 
 def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
     """Estimated USD cost of one call; 0.0 for unknown models."""
-    price_in, price_out = _PRICES.get(model.strip().lower(), (0.0, 0.0))
+    name = model.strip().lower()
+    price_in, price_out = _PRICES.get(name) or _PRICES.get(name.rsplit("/", 1)[-1]) or (0.0, 0.0)
     return round((input_tokens * price_in + output_tokens * price_out) / 1_000_000, 8)
+
+
+# Vendor-prefixed ids ("openai/gpt-4.1-mini") also match by their bare name.
+for _name, _price in list(_PRICES.items()):
+    _PRICES.setdefault(_name.rsplit("/", 1)[-1], _price)

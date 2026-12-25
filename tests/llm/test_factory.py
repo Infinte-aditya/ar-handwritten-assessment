@@ -34,7 +34,16 @@ def test_builds_cached_provider(tmp_path: Path) -> None:
     assert isinstance(p._inner, OpenAICompatProvider)
     assert p._inner._json_mode == "object"
     assert p.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    assert p._dir == tmp_path / "cache" / "nvidia" / "nvidia_nemotron-3.5-super-vl-120b-a12b"
+    assert p._dir.parent == tmp_path / "cache" / "nvidia"
+    assert p._dir.name.startswith("nvidia_nemotron-3.5-super-vl-120b-a12b-")
+
+
+def test_cache_dir_keyed_on_base_url(tmp_path: Path) -> None:
+    kw = {"SCRIPTMARK_PROVIDER": "openai-compatible", "SCRIPTMARK_MODEL": "m", "SCRIPTMARK_API_KEY": "k"}
+    a = build_provider(settings(tmp_path, SCRIPTMARK_BASE_URL="http://a.test/v1", **kw))
+    b = build_provider(settings(tmp_path, SCRIPTMARK_BASE_URL="http://b.test/v1", **kw))
+    assert isinstance(a, CachingProvider) and isinstance(b, CachingProvider)
+    assert a._dir != b._dir
 
 
 def test_openrouter_headers(tmp_path: Path) -> None:
@@ -68,3 +77,25 @@ def test_record_writes_replay_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     build_provider(s).complete_json(req)
     assert (rdir / f"{req.cache_key()}.json").exists()
     assert CachingProvider(None, rdir, mode="replay").complete_json(req).data == {"ok": True}
+
+
+def test_record_layer_does_not_read_other_models_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Fake:
+        name = "fake"
+
+        def __init__(self, model: str) -> None:
+            self.model = model
+
+        def complete_json(self, request: LLMRequest) -> LLMResponse:
+            return LLMResponse(data={"m": self.model}, usage=Usage(calls=1), model=self.model)
+
+    req = LLMRequest(system="s", parts=(TextPart("q"),), schema_name="n", json_schema={})
+    rdir = tmp_path / "replay"
+    out = []
+    for model in ("A", "B"):
+        monkeypatch.setattr("scriptmark.llm.factory._build_real", lambda s, m=model: Fake(m))
+        s = settings(
+            tmp_path, NVIDIA_API_KEY="k", SCRIPTMARK_MODEL=model, SCRIPTMARK_RECORD="1", SCRIPTMARK_REPLAY_DIR=str(rdir)
+        )
+        out.append(build_provider(s).complete_json(req).data)
+    assert out == [{"m": "A"}, {"m": "B"}]

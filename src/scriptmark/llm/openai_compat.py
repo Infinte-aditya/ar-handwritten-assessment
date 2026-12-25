@@ -20,6 +20,7 @@ from scriptmark.llm.base import (
     ProviderError,
     ResponseFormatError,
     RetryableProviderError,
+    validate_api_key,
 )
 from scriptmark.llm.jsonparse import extract_json_object
 from scriptmark.llm.pricing import estimate_cost
@@ -29,6 +30,7 @@ logger = logging.getLogger("scriptmark.llm")
 
 RETRYABLE_STATUS = frozenset({408, 409, 429})
 MAX_RETRY_AFTER = 20.0
+DEFAULT_ATTEMPTS = 4
 JSON_ONLY = "Respond with a single JSON object only."
 
 
@@ -43,8 +45,9 @@ def is_retryable_status(status: int) -> bool:
 
 
 def retry_delay(attempt: int, response: httpx.Response | None) -> float:
-    """Exponential backoff ``0.5 * 2**attempt`` plus jitter, honouring ``Retry-After`` (capped)."""
-    delay = 0.5 * 2**attempt + random.uniform(0, 0.25)
+    """Exponential backoff plus jitter (base 0.5 s, 2 s after a 429), honouring ``Retry-After`` (capped)."""
+    base = 2.0 if response is not None and response.status_code == 429 else 0.5
+    delay = base * 2**attempt + random.uniform(0, 0.25)
     if response is not None:
         with contextlib.suppress(ValueError):
             delay = max(delay, float(response.headers.get("Retry-After", "0")))
@@ -73,6 +76,8 @@ def post_with_retry(
         response: httpx.Response | None = None
         try:
             response = client.post(url, headers=headers, json=payload)
+        except (UnicodeEncodeError, httpx.LocalProtocolError):
+            raise ProviderError("the request could not be encoded (check the API key and base URL)") from None
         except httpx.TimeoutException:
             last = "request timed out"
         except httpx.TransportError as exc:
@@ -117,16 +122,17 @@ class OpenAICompatProvider:
         base_url: str,
         name: str = "openai-compatible",
         timeout: float = 90,
-        max_retries: int = 3,
+        max_attempts: int | None = None,
+        max_retries: int | None = None,
         client: httpx.Client | None = None,
         extra_headers: dict[str, str] | None = None,
         json_mode: Literal["schema", "object", "none"] = "object",
     ) -> None:
         self.name = name
         self.model = model
-        self._api_key = api_key
+        self._api_key = validate_api_key(api_key)
         self._url = base_url.rstrip("/") + "/chat/completions"
-        self._max_retries = max_retries
+        self._max_attempts = max_attempts if max_attempts is not None else (max_retries or DEFAULT_ATTEMPTS)
         self._client = client or httpx.Client(timeout=timeout)
         self._extra_headers = dict(extra_headers or {})
         self._json_mode = json_mode
@@ -172,7 +178,7 @@ class OpenAICompatProvider:
             self._url,
             headers=headers,
             payload=payload,
-            attempts=self._max_retries,
+            attempts=self._max_attempts,
             sleep=lambda s: self._sleep(s),
         )
 
@@ -187,9 +193,13 @@ class OpenAICompatProvider:
         latency_ms = int((time.perf_counter() - started) * 1000)
         try:
             body = response.json()
-            text = _text_of(body["choices"][0]["message"]["content"])
+            choice = body["choices"][0]
+            text = _text_of(choice["message"]["content"])
+            finish = choice.get("finish_reason")
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ResponseFormatError("unexpected response shape from model API") from exc
+        if finish == "length":
+            raise ResponseFormatError("model output was cut off (max_tokens)")
         raw_usage = body.get("usage") or {}
         tokens_in = int(raw_usage.get("prompt_tokens") or 0)
         tokens_out = int(raw_usage.get("completion_tokens") or 0)
@@ -200,5 +210,5 @@ class OpenAICompatProvider:
             latency_ms=latency_ms,
             calls=1,
         )
-        data = extract_json_object(text)
+        data = extract_json_object(text, request.json_schema.get("required"))
         return LLMResponse(data=data, usage=usage, model=self.model, raw_text=text)

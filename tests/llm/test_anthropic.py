@@ -84,3 +84,26 @@ def test_exhausted_and_auth() -> None:
         make(lambda r: httpx.Response(529)).complete_json(request())
     with pytest.raises(ProviderError, match="API key"):
         make(lambda r: httpx.Response(401)).complete_json(request())
+
+
+def test_max_tokens_stop_reason_is_format_error() -> None:
+    from scriptmark.llm.base import ResponseFormatError
+
+    body = {"content": [{"type": "text", "text": '{"answer": "x'}], "stop_reason": "max_tokens"}
+    with pytest.raises(ResponseFormatError, match="cut off"):
+        make(lambda r: httpx.Response(200, json=body)).complete_json(request())
+
+
+def test_invalid_api_key_rejected() -> None:
+    with pytest.raises(ProviderError) as ei:
+        AnthropicProvider(api_key="ak-secret\u201c", model="m")
+    assert "secret" not in str(ei.value)
+
+
+def test_local_protocol_error_not_retried() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("bad header")
+
+    with pytest.raises(ProviderError) as ei:
+        make(handler).complete_json(request())
+    assert not isinstance(ei.value, RetryableProviderError)

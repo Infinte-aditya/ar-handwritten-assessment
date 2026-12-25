@@ -163,12 +163,20 @@ def _transcribe_tokens(n_questions: int) -> int:
     return min(8000, max(1200, 400 + 250 * n_questions))
 
 
+PROMPT_VERSION = "2026-12-25.1"
+"""Bump when any prompt or schema changes, so old recordings stop matching."""
+
+
+def _replay(replay_key: str | None) -> dict[str, str]:
+    return {"replay_key": replay_key} if replay_key else {}
+
+
 def _key_header(key: AnswerKey) -> str:
     subject = f" ({key.subject})" if key.subject else ""
     return f"Exam: {key.title}{subject}"
 
 
-def transcribe_whole_page_request(key: AnswerKey, page_jpegs: list[bytes]) -> LLMRequest:
+def transcribe_whole_page_request(key: AnswerKey, page_jpegs: list[bytes], replay_key: str | None = None) -> LLMRequest:
     """One request with every page of a script on ordinary paper; asks for text, page and bbox per question."""
     intro = (
         f"{_key_header(key)}\n"
@@ -184,11 +192,11 @@ def transcribe_whole_page_request(key: AnswerKey, page_jpegs: list[bytes]) -> LL
         schema_name=TRANSCRIBE_SCHEMA_NAME,
         json_schema=TRANSCRIBE_SCHEMA,
         max_tokens=_transcribe_tokens(len(key.questions)),
-        metadata={"step": "transcribe", "mode": "whole_page"},
+        metadata={"step": "transcribe", "mode": "whole_page", **_replay(replay_key)},
     )
 
 
-def transcribe_crops_request(key: AnswerKey, crops: dict[str, bytes]) -> LLMRequest:
+def transcribe_crops_request(key: AnswerKey, crops: dict[str, bytes], replay_key: str | None = None) -> LLMRequest:
     """One request with a labelled image of each question's answer box (key order; never the name box)."""
     questions = [q for q in key.questions if q.id in crops]
     intro = (
@@ -205,7 +213,7 @@ def transcribe_crops_request(key: AnswerKey, crops: dict[str, bytes]) -> LLMRequ
         schema_name=TRANSCRIBE_SCHEMA_NAME,
         json_schema=TRANSCRIBE_SCHEMA,
         max_tokens=_transcribe_tokens(len(questions)),
-        metadata={"step": "transcribe", "mode": "template"},
+        metadata={"step": "transcribe", "mode": "template", **_replay(replay_key)},
     )
 
 

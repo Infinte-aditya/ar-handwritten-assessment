@@ -10,9 +10,9 @@ from typing import Any
 
 import httpx
 
-from scriptmark.llm.base import ImagePart, LLMRequest, LLMResponse, ResponseFormatError
+from scriptmark.llm.base import ImagePart, LLMRequest, LLMResponse, ResponseFormatError, validate_api_key
 from scriptmark.llm.jsonparse import extract_json_object
-from scriptmark.llm.openai_compat import post_with_retry, raise_for_status, system_with_schema
+from scriptmark.llm.openai_compat import DEFAULT_ATTEMPTS, post_with_retry, raise_for_status, system_with_schema
 from scriptmark.llm.pricing import estimate_cost
 from scriptmark.models import Usage
 
@@ -32,14 +32,15 @@ class AnthropicProvider:
         api_key: str,
         model: str,
         timeout: float = 90,
-        max_retries: int = 3,
+        max_attempts: int | None = None,
+        max_retries: int | None = None,
         client: httpx.Client | None = None,
         base_url: str = "https://api.anthropic.com",
     ) -> None:
         self.model = model
-        self._api_key = api_key
+        self._api_key = validate_api_key(api_key)
         self._url = base_url.rstrip("/") + "/v1/messages"
-        self._max_retries = max_retries
+        self._max_attempts = max_attempts if max_attempts is not None else (max_retries or DEFAULT_ATTEMPTS)
         self._client = client or httpx.Client(timeout=timeout)
         self._sleep: Callable[[float], None] = time.sleep
 
@@ -78,7 +79,7 @@ class AnthropicProvider:
             self._url,
             headers=headers,
             payload=self._payload(request),
-            attempts=self._max_retries,
+            attempts=self._max_attempts,
             sleep=lambda s: self._sleep(s),
         )
         raise_for_status(response)
@@ -89,6 +90,8 @@ class AnthropicProvider:
             text = str(blocks[0]["text"])
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ResponseFormatError("unexpected response shape from Anthropic API") from exc
+        if body.get("stop_reason") == "max_tokens":
+            raise ResponseFormatError("model output was cut off (max_tokens)")
         raw_usage = body.get("usage") or {}
         tokens_in = int(raw_usage.get("input_tokens") or 0)
         tokens_out = int(raw_usage.get("output_tokens") or 0)
@@ -99,4 +102,9 @@ class AnthropicProvider:
             latency_ms=latency_ms,
             calls=1,
         )
-        return LLMResponse(data=extract_json_object(text), usage=usage, model=self.model, raw_text=text)
+        return LLMResponse(
+            data=extract_json_object(text, request.json_schema.get("required")),
+            usage=usage,
+            model=self.model,
+            raw_text=text,
+        )

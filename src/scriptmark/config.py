@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 from scriptmark.llm.base import ProviderError
 
@@ -52,8 +52,8 @@ class Settings(BaseModel):
     data_dir: Path
     replay_dir: Path | None = None
     record: bool = False
-    max_concurrency: int = 4
-    timeout: float = 90
+    max_concurrency: int = Field(default=4, ge=1)
+    timeout: float = Field(default=90, gt=0)
 
     def resolved_model(self) -> str:
         if self.model:
@@ -77,8 +77,9 @@ class Settings(BaseModel):
             return value or None
 
         provider = get("SCRIPTMARK_PROVIDER") or "nvidia"
-        key = get("SCRIPTMARK_API_KEY")
-        for var in (KEY_ENV_VARS.get(provider), "VISION_API_KEY"):
+        # Provider-specific variable first so switching provider never sends one vendor's key to another.
+        key = None
+        for var in (KEY_ENV_VARS.get(provider), "SCRIPTMARK_API_KEY", "VISION_API_KEY"):
             if key is None and var:
                 key = get(var)
         data_dir = Path(get("SCRIPTMARK_DATA_DIR") or _default_data_dir(e)).expanduser()

@@ -11,3 +11,11 @@ def test_known_model_scales() -> None:
 
 
 import pytest  # noqa: E402
+
+
+def test_vendor_prefix_normalised() -> None:
+    from scriptmark.llm.pricing import estimate_cost
+
+    assert estimate_cost("openai/gpt-4.1-mini", 1_000_000, 0) == estimate_cost("gpt-4.1-mini", 1_000_000, 0) > 0
+    assert estimate_cost("anthropic/claude-haiku-5-5", 1_000_000, 0) > 0
+    assert estimate_cost("gemini-2.5-flash", 1_000_000, 0) > 0

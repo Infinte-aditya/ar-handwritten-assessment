@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable
 from typing import Any
 
@@ -110,6 +111,14 @@ def blank_transcription(question_id: str, note: str = "") -> Transcription:
     return Transcription(question_id=question_id, text="", confidence=0.0, notes=note)
 
 
+def _replay_key(kind: str, key: AnswerKey, source_digest: str | None, qids: Iterable[str]) -> str | None:
+    """Stable id of a logical request (independent of JPEG bytes); ``None`` without a ``source_digest``."""
+    if not source_digest:
+        return None
+    raw = f"{kind}|{prompts.PROMPT_VERSION}|{key.fingerprint()}|{source_digest}|{','.join(qids)}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 class Transcriber:
     """Turns page images or answer-box crops into transcriptions with one model call. Stateless, thread-safe."""
 
@@ -117,12 +126,15 @@ class Transcriber:
         self._provider = provider
         self._header_fraction = header_fraction
 
-    def whole_page(self, key: AnswerKey, images: list[np.ndarray]) -> TranscriptionResult:
+    def whole_page(
+        self, key: AnswerKey, images: list[np.ndarray], source_digest: str | None = None
+    ) -> TranscriptionResult:
         """Transcribe every question from whole pages (header band blanked on each page before upload)."""
         if not images:
             raise ValueError("no page images to transcribe")
         jpegs = [encode_jpeg(blank_header(img, self._header_fraction), max_side=PAGE_MAX_SIDE) for img in images]
-        response = self._provider.complete_json(prompts.transcribe_whole_page_request(key, jpegs))
+        replay_key = _replay_key("whole_page", key, source_digest, key.question_ids)
+        response = self._provider.complete_json(prompts.transcribe_whole_page_request(key, jpegs, replay_key))
         found, warnings = parse_transcriptions(response.data, key.question_ids, page_count=len(images))
         missing = [q for q in key.question_ids if q not in found]
         if missing:
@@ -134,7 +146,13 @@ class Transcriber:
         out = {q: found.get(q) or blank_transcription(q, note) for q in key.question_ids}
         return out, response.usage, warnings
 
-    def crops(self, key: AnswerKey, crops: dict[str, np.ndarray], bboxes: dict[str, BBox]) -> TranscriptionResult:
+    def crops(
+        self,
+        key: AnswerKey,
+        crops: dict[str, np.ndarray],
+        bboxes: dict[str, BBox],
+        source_digest: str | None = None,
+    ) -> TranscriptionResult:
         """Transcribe answer-box crops (one labelled image per question); boxes come from ``bboxes``."""
         ids = [q for q in key.question_ids if q in crops]
         warnings: list[str] = []
@@ -142,7 +160,8 @@ class Transcriber:
         found: dict[str, Transcription] = {}
         if ids:
             jpegs = {q: encode_jpeg(crops[q], max_side=CROP_MAX_SIDE) for q in ids}
-            response = self._provider.complete_json(prompts.transcribe_crops_request(key, jpegs))
+            replay_key = _replay_key("crops", key, source_digest, ids)
+            response = self._provider.complete_json(prompts.transcribe_crops_request(key, jpegs, replay_key))
             usage = response.usage
             found, warnings = parse_transcriptions(response.data, ids)
             returned_nothing = [q for q in ids if q not in found]

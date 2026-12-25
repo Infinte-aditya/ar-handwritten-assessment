@@ -208,3 +208,28 @@ def test_crops_uses_given_bboxes_not_the_models(key: AnswerKey) -> None:
     assert got["Q8"].text == "" and got["Q8"].confidence == 0.0
     assert any("Q8" in w for w in warnings)
     assert usage.calls == 1
+
+
+def test_replay_key_survives_reencoded_images(key: AnswerKey, tmp_path: Path) -> None:
+    from scriptmark.llm.caching import CachingProvider
+
+    reply = answers(*[ans(q.id, "x", page=1) for q in key.questions])
+    recorder = CachingProvider(FakeProvider([reply]), tmp_path, mode="write")
+    Transcriber(recorder).whole_page(key, [page(value=255)], source_digest="abc")
+    replay = CachingProvider(None, tmp_path, mode="replay")
+    # Slightly different pixels -> different JPEG bytes, same logical request.
+    out, _, _ = Transcriber(replay).whole_page(key, [page(value=250)], source_digest="abc")
+    assert set(out) == set(key.question_ids)
+    with pytest.raises(ProviderError):
+        Transcriber(replay).whole_page(key, [page(value=250)], source_digest="other")
+    with pytest.raises(ProviderError):  # no digest -> byte-hash key -> miss
+        Transcriber(replay).whole_page(key, [page(value=250)])
+
+
+def test_crops_replay_key_and_prompt_version(key: AnswerKey) -> None:
+    crops = {q.id: b"j" for q in key.questions}
+    r1 = prompts.transcribe_crops_request(key, crops, replay_key="k")
+    assert r1.metadata["replay_key"] == "k" and r1.metadata["step"] == "transcribe"
+    assert "replay_key" not in prompts.transcribe_crops_request(key, crops).metadata
+    assert prompts.PROMPT_VERSION == "2026-12-25.1"
+    assert r1 == prompts.transcribe_crops_request(key, crops)  # metadata not compared

@@ -79,6 +79,16 @@ class ResponseFormatError(ProviderError):
     """The model answered, but not with valid JSON matching the schema."""
 
 
+def validate_api_key(key: str) -> str:
+    """Strip ``key`` and require printable ASCII without whitespace; never echoes the value."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        raise ProviderError("API key is empty")
+    if not all(0x21 <= ord(c) <= 0x7E for c in cleaned):
+        raise ProviderError("API key contains invalid characters — re-copy it")
+    return cleaned
+
+
 @runtime_checkable
 class Provider(Protocol):
     name: str

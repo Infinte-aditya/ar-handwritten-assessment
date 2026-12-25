@@ -58,7 +58,7 @@ def test_api_key_fallbacks() -> None:
     assert Settings.from_env(env).api_key.get_secret_value() == "a"  # type: ignore[union-attr]
     env = {"SCRIPTMARK_PROVIDER": "openrouter", "VISION_API_KEY": "v"}
     assert Settings.from_env(env).api_key.get_secret_value() == "v"  # type: ignore[union-attr]
-    env = {"SCRIPTMARK_API_KEY": "explicit", "NVIDIA_API_KEY": "n"}
+    env = {"SCRIPTMARK_API_KEY": "explicit"}
     assert Settings.from_env(env).api_key.get_secret_value() == "explicit"  # type: ignore[union-attr]
 
 
@@ -73,3 +73,20 @@ def test_bad_provider_and_blank_values() -> None:
     with pytest.raises(ValidationError):
         Settings.from_env({"SCRIPTMARK_PROVIDER": "bogus"})
     assert Settings.from_env({"SCRIPTMARK_MODEL": "  ", "SCRIPTMARK_API_KEY": ""}).model is None
+
+
+def test_provider_specific_key_beats_generic_and_no_cross_vendor_leak() -> None:
+    env = {"SCRIPTMARK_API_KEY": "generic", "NVIDIA_API_KEY": "n"}
+    assert Settings.from_env(env).api_key.get_secret_value() == "n"  # type: ignore[union-attr]
+    env = {"SCRIPTMARK_PROVIDER": "openai-compatible", "SCRIPTMARK_API_KEY": "generic", "NVIDIA_API_KEY": "n"}
+    assert Settings.from_env(env).api_key.get_secret_value() == "generic"  # type: ignore[union-attr]
+    env = {"SCRIPTMARK_PROVIDER": "openai", "NVIDIA_API_KEY": "n"}
+    assert Settings.from_env(env).api_key is None
+
+
+@pytest.mark.parametrize(
+    "var,val", [("SCRIPTMARK_MAX_CONCURRENCY", "0"), ("SCRIPTMARK_TIMEOUT", "0"), ("SCRIPTMARK_TIMEOUT", "-3")]
+)
+def test_bounds(var: str, val: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings.from_env({var: val})
