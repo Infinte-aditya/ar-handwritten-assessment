@@ -85,7 +85,7 @@ def test_idempotent_and_returns_copy() -> None:
 
 
 def test_custom_thresholds() -> None:
-    assert not apply_review_flags(grade(t_conf=0.6), transcription_threshold=0.5).needs_review
+    assert not apply_review_flags(grade(t_conf=0.6), transcription_threshold=0.5, grade_threshold=0.5).needs_review
     g = grade(scheme="rubric", source="model", conf=0.75)
     assert apply_review_flags(g, grade_threshold=0.8).needs_review
     assert not apply_review_flags(g).needs_review

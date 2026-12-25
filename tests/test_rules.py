@@ -192,3 +192,37 @@ def test_keyword_negation_is_flagged() -> None:
     assert res.uncertain and "oxygen" in res.uncertain[0]
     assert not grade_rule(k, "plants release oxygen").uncertain
     assert grade_rule(k, "it does not release oxygen").uncertain
+
+
+# --- review fix 4 (I2): final-answer heuristics and the "expected answer is in the working" safety net ----------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("x = 3\ncheck: 2(3)+5 = 11", 3),
+        ("2x+5=11\n2x=6\nx=3\nLHS = 2(3)+5 = 11 = RHS", 3),
+        ("ans is 2x = 6 so x is 3", 3),
+        ("In 3 hours it goes 150 km so speed is 50 km/h", 50),
+        ("speed = 150/3\n= 50 km/h\n(Q6)", 50),
+        ("Verify: 2*3+5 = 11\nx = 3", 3),
+        ("(ii)\nx = 3", 3),
+    ],
+)
+def test_final_number_ignores_checks_labels_and_takes_last_number(text: str, expected: float) -> None:
+    assert parse_final_number(text) == expected
+
+
+def test_final_number_falls_back_when_only_check_lines_exist() -> None:
+    assert parse_final_number("check: 4 + 7 = 11") == 11
+
+
+@pytest.mark.parametrize("text", ["x = 6\nso x = 6 (2x = 6 means x = 3 really)", "2(3)+5 = 11\nsorry\nx = 7"])
+def test_expected_answer_in_working_but_not_final_is_flagged(text: str) -> None:
+    r = grade_rule(q(scheme="numeric", answer=3, marks=3), text)
+    assert r.awarded == 0 and any("appears in the working" in u for u in r.uncertain)
+
+
+def test_clean_wrong_answer_is_not_flagged() -> None:
+    r = grade_rule(q(scheme="numeric", answer=3, marks=3), "x = 5")
+    assert r.awarded == 0 and r.uncertain == []

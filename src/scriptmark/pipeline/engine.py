@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -76,6 +77,12 @@ KEY_EDITED_WARNING = (
 )
 
 
+KEY_CHANGED_WARNING = (
+    "The answer key was edited after this script was graded, so some marks come from the old key and this one "
+    "re-marked question from the new key. Grade the whole script again to mark everything the same way."
+)
+
+
 class EngineError(RuntimeError):
     """The script cannot be graded as asked (no pages, unreadable image, sheet not recognised...)."""
 
@@ -86,6 +93,10 @@ class EngineSettings:
     grade_threshold: float = 0.70
     max_concurrency: int = 4
     enhance: bool = True
+    header_fraction: float = DEFAULT_HEADER_FRACTION
+    """Top strip of every whole page that is blanked before upload (where names are written)."""
+    max_images_per_request: int = 16
+    """Most answer-box crops sent in one model request (some endpoints cap images); 0 = no limit."""
 
     def __post_init__(self) -> None:
         for name in ("transcription_threshold", "grade_threshold"):
@@ -93,6 +104,10 @@ class EngineSettings:
                 raise ValueError(f"{name} must be between 0 and 1")
         if self.max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
+        if not 0.0 <= self.header_fraction <= 0.5:
+            raise ValueError("header_fraction must be between 0 and 0.5")
+        if self.max_images_per_request < 0:
+            raise ValueError("max_images_per_request must not be negative")
 
 
 class _Progress:
@@ -159,8 +174,28 @@ def _photo_bbox(page: DetectedPage, question_id: str, shape: tuple[int, ...], pa
     return coerce_bbox([x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h], page_index)
 
 
-def _unread_transcription(question_id: str) -> Transcription:
-    return Transcription(question_id=question_id, text="", confidence=0.0, notes="Not read: the model call failed.")
+NO_ANSWER_FOUND = "No answer was found on the page for this question — check the script."
+MODEL_FAILURE_WARNING = "The AI model could not mark "
+
+
+def _blank_whole_page(grade: QuestionGrade) -> bool:
+    return grade.transcription.is_blank and not grade.transcription.corrected_by_teacher
+
+
+def _model_failure_warnings(grades: list[QuestionGrade]) -> list[str]:
+    failed = [g.question_id for g in grades if any(r.startswith(MODEL_ERROR_PREFIX) for r in g.review_reasons)]
+    if not failed:
+        return []
+    return [
+        f"{MODEL_FAILURE_WARNING}{join_ids(failed)}; "
+        f"{'it has' if len(failed) == 1 else 'they have'} been given 0 and flagged for you to mark."
+    ]
+
+
+def _unread_transcription(question_id: str, bbox: BBox | None = None) -> Transcription:
+    return Transcription(
+        question_id=question_id, text="", confidence=0.0, notes="Not read: the model call failed.", bbox=bbox
+    )
 
 
 class GradingEngine:
@@ -169,7 +204,13 @@ class GradingEngine:
     def __init__(self, provider: Provider, settings: EngineSettings | None = None) -> None:
         self.provider = provider
         self.settings = settings or EngineSettings()
-        self._transcriber = Transcriber(provider, header_fraction=DEFAULT_HEADER_FRACTION)
+        self._transcriber = Transcriber(
+            provider,
+            header_fraction=self.settings.header_fraction,
+            max_images_per_request=self.settings.max_images_per_request,
+        )
+        # One limiter for every script this engine grades at once, so concurrent scripts share the model's rate limit.
+        self._model_slots = threading.BoundedSemaphore(self.settings.max_concurrency)
 
     # ------------------------------------------------------------------ public API
 
@@ -189,8 +230,12 @@ class GradingEngine:
         """
         if mode not in get_args(Mode):
             raise EngineError(f"Unknown mode {mode!r}; use one of {', '.join(get_args(Mode))}.")
+        if isinstance(pages, str | Path | bytes | bytearray):
+            raise EngineError("Give the pages as a list (one entry per page), not a single file path or image.")
         if not pages:
             raise EngineError("No pages were given for this script.")
+        if len({isinstance(p, bytes | bytearray) for p in pages}) > 1:
+            raise EngineError("Give either all file paths or all image bytes for a script, not a mix of both.")
         report = _Progress(progress)
         report(READING, 0.1)
         images = self._load(pages)
@@ -204,9 +249,12 @@ class GradingEngine:
         report(READING, 0.2)
         source_digest = _source_digest(pages)
         used = [d for d in detected if d is not None]
+        template_boxes: dict[str, BBox] = {}
         try:
             if page_mode == "template":
-                transcriptions, usage, notes = self._transcribe_template(key, images, used, source_digest)
+                transcriptions, usage, notes = self._transcribe_template(
+                    key, images, used, source_digest, template_boxes
+                )
             else:
                 prepared = [
                     img if d is None else _blank_name_box(img, d) for img, d in zip(images, detected, strict=True)
@@ -214,21 +262,36 @@ class GradingEngine:
                 if self.settings.enhance:
                     prepared = [enhance(img) for img in prepared]
                 transcriptions, usage, notes = self._transcriber.whole_page(key, prepared, source_digest=source_digest)
-        except ProviderError as e:
-            log.warning("transcription failed: %s", e)
+        except EngineError:
+            raise
+        except Exception as e:  # a provider/imaging bug must not lose the script: flag everything instead
+            if isinstance(e, ProviderError):
+                detail = str(e) or type(e).__name__
+            else:
+                log.exception("transcription failed unexpectedly")
+                detail = f"unexpected {type(e).__name__}"
+            log.warning("transcription failed: %s", detail)
             warnings.append(
                 f"The handwriting could not be read because the AI model could not be reached or answered badly "
-                f"({e}). Every question has been flagged for you to mark by hand, or you can grade this script again "
-                "later."
+                f"({detail}). Every question has been flagged for you to mark by hand, or you can grade this "
+                "script again later."
             )
-            grades = [model_error_grade(q, _unread_transcription(q.id), str(e)) for q in key.questions]
+            spent = getattr(e, "usage", None)
+            usage = spent if isinstance(spent, Usage) else Usage()
+            grades = [
+                model_error_grade(q, _unread_transcription(q.id, template_boxes.get(q.id)), detail)
+                for q in key.questions
+            ]
             grades = self._check_sheet_identity(key, page_mode, detected, grades, warnings)
             report(DONE, 1.0)
-            return self._result(key, page_mode, stored, grades, Usage(), warnings, student_ref)
+            return self._result(key, page_mode, stored, grades, usage, warnings, student_ref)
         warnings += notes
         report(MARKING, 0.5)
         grades, grade_usage, grade_warnings = self._grade_all(key, transcriptions, report, start=0.5, end=0.95)
         warnings += grade_warnings
+        if page_mode == "whole_page":
+            # The model decides which handwriting belongs to which question, so a "blank" may be a misplaced answer.
+            grades = [_with_reason(g, NO_ANSWER_FOUND) if _blank_whole_page(g) else g for g in grades]
         grades = self._check_sheet_identity(key, page_mode, detected, grades, warnings)
         result = self._result(key, page_mode, stored, grades, usage + grade_usage, warnings, student_ref)
         report(DONE, 1.0)
@@ -252,9 +315,8 @@ class GradingEngine:
             confidence=1.0,
             legible=True,
             bbox=old.transcription.bbox,
-            notes=old.transcription.notes,
             corrected_by_teacher=True,
-        )
+        )  # machine notes ("not read", "parts joined") and final_answer described the old text: dropped
         grade, usage = self._grade_one(question, transcription)
         flagged = self._flag(grade)
         new = result.model_copy(deep=True)
@@ -267,6 +329,10 @@ class GradingEngine:
                     update={"approved": False, "awarded": ov.awarded if mark_changed else None}
                 )
         new.usage = result.usage + usage
+        new.warnings = [w for w in new.warnings if not w.startswith(MODEL_FAILURE_WARNING)]
+        new.warnings += _model_failure_warnings(new.grades)
+        if key.fingerprint() != result.key_fingerprint and KEY_CHANGED_WARNING not in new.warnings:
+            new.warnings.append(KEY_CHANGED_WARNING)
         return new
 
     def grade_text(self, key: AnswerKey, answers: Mapping[str, str], *, student_ref: str = "") -> ScriptResult:
@@ -387,10 +453,15 @@ class GradingEngine:
         return [_with_reason(g, UNREAD_CODE_REASON) if g.question_id in flagged else g for g in grades]
 
     def _transcribe_template(
-        self, key: AnswerKey, images: list[np.ndarray], detected: list[DetectedPage], source_digest: str
+        self,
+        key: AnswerKey,
+        images: list[np.ndarray],
+        detected: list[DetectedPage],
+        source_digest: str,
+        bboxes: dict[str, BBox],
     ) -> TranscriptionResult:
+        """``bboxes`` is filled in as boxes are found, so the caller still has them if the model call fails."""
         crops: dict[str, np.ndarray] = {}
-        bboxes: dict[str, BBox] = {}
         seen: dict[int, int] = {}
         warnings: list[str] = []
         for upload_index, page in enumerate(detected):
@@ -410,6 +481,9 @@ class GradingEngine:
 
     def _grade_one(self, question: Question, transcription: Transcription) -> tuple[QuestionGrade, Usage]:
         try:
+            if question.scheme == "rubric":
+                with self._model_slots:
+                    return grade_question(question, transcription, self.provider)
             return grade_question(question, transcription, self.provider)
         except Exception as e:  # a provider bug must not lose the whole script
             log.exception("grading %s failed", question.id)
@@ -449,13 +523,7 @@ class GradingEngine:
                     report(MARKING, start + (end - start) * len(results) / total)
         grades = [self._flag(results[q.id][0]) for q in key.questions]
         usage = sum((results[q.id][1] for q in key.questions), Usage())
-        failed = [g.question_id for g in grades if any(r.startswith(MODEL_ERROR_PREFIX) for r in g.review_reasons)]
-        warnings = []
-        if failed:
-            warnings.append(
-                f"The AI model could not mark {join_ids(failed)}; "
-                f"{'it has' if len(failed) == 1 else 'they have'} been given 0 and flagged for you to mark."
-            )
+        warnings = _model_failure_warnings(grades)
         return grades, usage, warnings
 
     def _result(

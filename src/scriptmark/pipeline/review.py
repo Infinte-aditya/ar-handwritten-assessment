@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from scriptmark.models import QuestionGrade
 from scriptmark.pipeline.grade import MODEL_ERROR_PREFIX
+from scriptmark.pipeline.normalize import MERGED_NOTE
 
 PARTIAL_RUBRIC_THRESHOLD = 0.85
 
 ILLEGIBLE = "The handwriting could not be read clearly."
 BLANK_UNSURE = "The answer looks blank, but the reader was not sure — check the page."
 PARTIAL_RUBRIC = "Partial credit on an open answer — please check the mark."
+ZERO_RUBRIC = "No credit for a written answer — please check the mark."
+MERGED_PARTS = "The reader found more than one piece for this answer and joined them — check the answer is complete."
 
 
 def _pct(value: float) -> str:
@@ -24,24 +27,26 @@ def apply_review_flags(
     reasons = list(grade.review_reasons)
     has_model_error = any(r.startswith(MODEL_ERROR_PREFIX) for r in reasons)
     computed: list[str] = []
+    reading_doubt = t.confidence < transcription_threshold
     if not t.legible:
         computed.append(ILLEGIBLE)
     if t.is_blank:
-        if t.confidence < transcription_threshold:
+        if reading_doubt:
             computed.append(BLANK_UNSURE)
-    elif t.confidence < transcription_threshold:
+    elif reading_doubt:
         computed.append(f"Low confidence reading the handwriting ({_pct(t.confidence)}).")
-    # Marking confidence is only its own reason when it is lower than the reading confidence (rules grades copy
-    # the reading confidence, so this fires only for the model's own doubt), and not when the model failed.
-    if not has_model_error and grade.confidence < grade_threshold and grade.confidence < t.confidence:
+    if MERGED_NOTE in t.notes and not t.corrected_by_teacher:
+        computed.append(MERGED_PARTS)
+    # A low marking confidence is its own reason, except when it is only the reading doubt copied over (rules
+    # grades reuse the reading confidence) which has already been reported; and not when the model failed.
+    same_cause = reading_doubt and grade.confidence >= t.confidence
+    if not has_model_error and grade.confidence < grade_threshold and not same_cause:
         computed.append(f"Low confidence in the suggested mark ({_pct(grade.confidence)}).")
-    if (
-        not has_model_error
-        and grade.scheme == "rubric"
-        and grade.status == "partial"
-        and grade.confidence < PARTIAL_RUBRIC_THRESHOLD
-    ):
-        computed.append(PARTIAL_RUBRIC)
+    if not has_model_error and grade.scheme == "rubric" and grade.confidence < PARTIAL_RUBRIC_THRESHOLD:
+        if grade.status == "partial":
+            computed.append(PARTIAL_RUBRIC)
+        elif grade.status == "zero" and not t.is_blank:
+            computed.append(ZERO_RUBRIC)
     for reason in computed:
         if reason not in reasons:
             reasons.append(reason)

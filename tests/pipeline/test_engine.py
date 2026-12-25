@@ -158,11 +158,11 @@ def test_template_bbox_is_in_photo_coordinates(key: AnswerKey, tmp_path: Path) -
 
 def test_auto_picks_whole_page_for_plain_paper(key: AnswerKey, blank_png: Path) -> None:
     fp = FakeProvider(responder(key))
-    result = GradingEngine(fp).grade_script(key, [blank_png, blank_png.read_bytes()])
+    result = GradingEngine(fp).grade_script(key, [blank_png.read_bytes(), blank_png.read_bytes()])
     assert result.mode == "whole_page"
     (treq,) = fp.by_schema("transcription")
     assert treq.image_count == 2
-    assert result.pages == [str(blank_png)]  # bytes are not stored
+    assert result.pages == []  # bytes are not stored
     assert result.grade("Q1").transcription.bbox is not None
 
 
@@ -216,7 +216,7 @@ def test_messy_whole_page_reply_normalised(key: AnswerKey, blank_png: Path) -> N
     raw = (
         "```json\n"
         '{"answers": [{"question_id": "Q1", "text": "N", "legible": true, "confidence": "0.9", "note": 1},'
-        '{"question_id": "Q3", "text": "x = 3", "legible": true, "confidence": 3}], "x": 1}\n```'
+        '{"question_id": "Q3", "text": "x = 3", "legible": true, "confidence": 1.0}], "x": 1}\n```'
     )
     fp = FakeProvider([raw])
     result = GradingEngine(fp).grade_script(key, [blank_png])
@@ -234,7 +234,8 @@ def test_blank_answers_score_zero_without_rubric_call(key: AnswerKey, blank_png:
     result = GradingEngine(fp).grade_script(key, [blank_png])
     assert fp.by_schema("rubric_grade") == []
     assert result.grade("Q8").awarded == 0 and result.grade("Q4").awarded == 0
-    assert not result.grade("Q8").needs_review  # the model was sure it was blank
+    # Whole-page mode: the model decides what belongs where, so even a sure blank is flagged for a glance.
+    assert result.grade("Q8").needs_review and "No answer was found" in " ".join(result.grade("Q8").review_reasons)
     assert result.final_total == key.total_marks - 9
 
 
@@ -545,7 +546,7 @@ def test_whole_page_on_detected_sheet_blanks_the_name_box(key: AnswerKey, blank_
     sheet = _sheet(key, 0)
     assert _red_pixels(sheet) > 1000
     shot = photo(sheet, jitter=0.05, seed=7)  # the sheet sits lower in the frame than the header band
-    for pages, mode in (([_png(shot)], "whole_page"), ([_png(shot), blank_png], "auto")):
+    for pages, mode in (([_png(shot)], "whole_page"), ([_png(shot), blank_png.read_bytes()], "auto")):
         fp = FakeProvider(responder(key))
         result = GradingEngine(fp).grade_script(key, pages, mode=mode)  # type: ignore[arg-type]
         assert result.mode == "whole_page"
@@ -610,7 +611,7 @@ def test_source_digest_is_passed_to_transcriber(
 
     monkeypatch.setattr(engine._transcriber, "whole_page", whole)
     monkeypatch.setattr(engine._transcriber, "crops", crops)
-    engine.grade_script(key, [blank_png, raw])
+    engine.grade_script(key, [blank_png.read_bytes(), raw])
     assert seen["whole_page"] == hashlib.sha256(blank_png.read_bytes() + raw).hexdigest()
     engine.grade_script(key, sheet_pngs)
     assert seen["crops"] == hashlib.sha256(b"".join(p.read_bytes() for p in sheet_pngs)).hexdigest()

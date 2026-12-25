@@ -1,12 +1,13 @@
 """Model prompts and JSON schemas for the two model steps: reading handwriting and rubric marking.
 
-The transcription step only *reads*; it never sees expected answers or the mark scheme, so it cannot "read" a
-correct answer into a wrong one. The rubric step only *judges* typed text. Neither step ever receives the
-student's name or reference.
+The transcription step only *reads*; it never sees expected answers or the mark scheme (for multiple choice it
+does see the listed options, which include the right one), so it cannot "read" a correct answer into a wrong
+one. The rubric step only *judges* typed text. Neither step ever receives the student's name or reference.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from scriptmark.llm.base import ContentPart, ImagePart, LLMRequest, TextPart
@@ -29,7 +30,16 @@ TRANSCRIBE_SCHEMA: dict[str, Any] = {
                     "legible": {"type": "boolean"},
                     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "notes": {"type": "string", "description": "Crossings-out, arrows, anything unusual"},
-                    "page": {"type": "integer", "minimum": 1, "description": "Whole-page mode: page number"},
+                    "final_answer": {
+                        "type": "string",
+                        "description": "The answer the student circled, boxed, underlined or wrote last as their "
+                        "final answer; empty string if unclear",
+                    },
+                    "page": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Whole-page mode: the N from the 'Page N:' label before the image",
+                    },
                     "bbox": {
                         "type": "array",
                         "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -73,7 +83,9 @@ mark them. You are a careful reader, not a marker.
 Rules:
 1. Transcribe exactly what the student wrote: keep their spelling, grammar, punctuation, numbers, units and \
 mistakes. Never correct, complete, tidy up or improve an answer, even when it is obviously wrong or misspelt. \
-Do not decide whether an answer is right.
+Do not decide whether an answer is right, and never nudge a misspelt or odd answer towards the option text or \
+the vocabulary of the question. Write in the language and script the student used; never translate or \
+transliterate.
 2. Crossed-out work: when the student crossed something out and wrote something else, transcribe only the \
 final answer that is not crossed out, and record what was crossed out in "notes" (for example \
 "crossed out: 12 km/h"). If the whole answer is crossed out, return "" and say so in notes. Follow arrows and \
@@ -94,9 +106,13 @@ you cannot read.
 for character where it matters (numbers, units, signs, decimal points, letters). 0.95+ = clear writing, \
 0.7 = one or two uncertain characters, below 0.5 = mostly guessing. Be honest: the teacher checks every \
 low-confidence answer, and an overconfident misreading costs a student marks.
-8. Privacy: never transcribe names, roll numbers, signatures, or any other personal details, even if they \
-appear inside an answer area. Leave them out.
-9. Output: return one entry for every question listed, in the order listed, including blank ones, using the \
+8. Privacy: never transcribe the student's own name, roll/registration number, class/section or signature. \
+Names that are part of an answer (scientists, units such as newton, historical figures, characters, places) \
+are answer content: transcribe them exactly.
+9. Final answer: for each answer also give "final_answer": the answer the student circled, boxed, underlined or \
+wrote last as their final answer, exactly as written (for example "3" or "x = 3" or "B"), or "" if it is not \
+clear which one they meant. Do not work it out yourself.
+10. Output: return one entry for every question listed, in the order listed, including blank ones, using the \
 question ids exactly as given. Do not include marks, corrections or comments on correctness anywhere. \
 Respond with a single JSON object only."""
 
@@ -108,8 +124,9 @@ so on. The top strip of each page has been blanked out on purpose (that is where
 its label and, if unlabelled, by what it answers. If an answer continues onto a later page, join the parts \
 in order.
 - Ignore printed text, doodles, page numbers and rough work clearly marked as rough or crossed out.
-- For each answer also give "page" (the page number from the label, starting at 1) and "bbox": [x, y, w, h], the \
-box around that answer's handwriting as fractions of the page width and height (0 to 1, origin at the top-left \
+- For each answer also give "page" (the N from the "Page N:" label just before that image, starting at 1; \
+not a page number the student wrote) and "bbox": [x, y, w, h], the box around \
+that answer's handwriting as fractions of the page width and height (0 to 1, origin at the top-left \
 corner). Omit "page" and "bbox" for answers you could not find."""
 
 _CROPS_RULES = """
@@ -146,6 +163,7 @@ Return one entry for every criterion, using the criterion ids exactly as given. 
 object only."""
 
 _ANSWER_TAG = "student_answer"
+_ANSWER_TAG_RE = re.compile(rf"<\s*/?\s*{_ANSWER_TAG}\s*>", re.IGNORECASE)
 
 
 def _question_line(q: Question) -> str:
@@ -159,11 +177,20 @@ def _question_list(questions: list[Question]) -> str:
     return "\n".join(_question_line(q) for q in questions)
 
 
-def _transcribe_tokens(n_questions: int) -> int:
-    return min(8000, max(1200, 400 + 250 * n_questions))
+TRANSCRIBE_MAX_TOKENS = 16000
+RUBRIC_MAX_TOKENS = 1500
 
 
-PROMPT_VERSION = "2026-12-25.1"
+def _template_tokens(answer_lines: int) -> int:
+    """Generous output budget for answer boxes: about 45 tokens per ruled line, plus JSON and notes."""
+    return min(TRANSCRIBE_MAX_TOKENS, max(2000, answer_lines * 45 + 800))
+
+
+def _whole_page_tokens(pages: int) -> int:
+    return min(TRANSCRIBE_MAX_TOKENS, 3000 * pages + 1000)
+
+
+PROMPT_VERSION = "2026-12-25.2"
 """Bump when any prompt or schema changes, so old recordings stop matching."""
 
 
@@ -191,7 +218,7 @@ def transcribe_whole_page_request(key: AnswerKey, page_jpegs: list[bytes], repla
         parts=tuple(parts),
         schema_name=TRANSCRIBE_SCHEMA_NAME,
         json_schema=TRANSCRIBE_SCHEMA,
-        max_tokens=_transcribe_tokens(len(key.questions)),
+        max_tokens=_whole_page_tokens(len(page_jpegs)),
         metadata={"step": "transcribe", "mode": "whole_page", **_replay(replay_key)},
     )
 
@@ -212,7 +239,7 @@ def transcribe_crops_request(key: AnswerKey, crops: dict[str, bytes], replay_key
         parts=tuple(parts),
         schema_name=TRANSCRIBE_SCHEMA_NAME,
         json_schema=TRANSCRIBE_SCHEMA,
-        max_tokens=_transcribe_tokens(len(questions)),
+        max_tokens=_template_tokens(sum(q.answer_lines for q in questions)),
         metadata={"step": "transcribe", "mode": "template", **_replay(replay_key)},
     )
 
@@ -229,13 +256,15 @@ def rubric_request(question: RubricQuestion, answer_text: str) -> LLMRequest:
         lines += ["", f"Model answer (one good answer, not the only acceptable wording): {question.model_answer}"]
     if question.guidance:
         lines += ["", f"Teacher's marking guidance: {question.guidance}"]
-    safe = answer_text.replace(f"<{_ANSWER_TAG}>", "").replace(f"</{_ANSWER_TAG}>", "")
+    safe = answer_text
+    while (stripped := _ANSWER_TAG_RE.sub("", safe)) != safe:  # repeat: removing a tag must not create another
+        safe = stripped
     lines += ["", "Student's answer (transcribed from handwriting):", f"<{_ANSWER_TAG}>", safe, f"</{_ANSWER_TAG}>"]
     return LLMRequest(
         system=_RUBRIC_SYSTEM,
         parts=(TextPart("\n".join(lines)),),
         schema_name=RUBRIC_SCHEMA_NAME,
         json_schema=RUBRIC_SCHEMA,
-        max_tokens=min(2000, 500 + 150 * len(question.criteria)),
+        max_tokens=RUBRIC_MAX_TOKENS,
         metadata={"step": "rubric", "question_id": question.id},
     )

@@ -275,6 +275,9 @@ class Transcription(StrictModel):
     bbox: BBox | None = None
     notes: str = ""
     corrected_by_teacher: bool = False
+    final_answer: str = Field(
+        default="", description="The answer the student circled/boxed/wrote last, as read by the model; '' if unclear"
+    )
 
     @property
     def is_blank(self) -> bool:

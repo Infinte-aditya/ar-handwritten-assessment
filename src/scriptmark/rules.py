@@ -24,6 +24,15 @@ _THOUSANDS_RE = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?!\d)", re.ASCII)
 _DECIMAL_COMMA_RE = re.compile(r"(?<![\d,.])(\d+),(\d{1,2})(?![\d,])", re.ASCII)
 _ANSWER_LINE_RE = re.compile(r"^\s*(?:(?:final\s+)?ans(?:wer)?\b|\u2234|therefore\b|hence\b|thus\b)", re.IGNORECASE)
 _VAR_LINE_RE = re.compile(r"^\s*[a-z]\s*=", re.IGNORECASE)
+_NOT_ANSWER_LINE_RE = re.compile(
+    r"^\s*(?:(?:check|verify|verification|lhs|rhs|page)\b|\(?q(?:uestion)?\s*\d+\)?[.:]?\s*$|\(?[ivx]+\)[.:]?\s*$)",
+    re.IGNORECASE,
+)
+"""Checking lines ("check: 2(3)+5 = 11"), LHS/RHS lines and bare labels ("(Q6)", "(ii)") never hold the answer."""
+EXPECTED_IN_WORKING = (
+    "The expected answer appears in the working but was not read as the final answer — "
+    "check which answer the student meant."
+)
 _DASHES = str.maketrans({"\u2212": "-", "\u2013": "-", "\u2012": "-", "\ufe63": "-", "\uff0d": "-"})
 _KEEP_PUNCT = frozenset("/+-=*.")
 _NEGATORS = frozenset(
@@ -153,14 +162,16 @@ def _distinct(values: list[float]) -> list[float]:
 def _final_number(text: Any) -> tuple[float | None, bool]:
     """``(value, ambiguous)``: the student's final numeric answer, as a teacher reads shown working.
 
-    Prefers lines starting "Ans"/"Answer"/"therefore"/"∴", then lines like "x = 3", then the last line with a
-    number; takes the last number after the last "=" on that line. ``ambiguous`` is True when the choice between
+    Ignores check/verify/LHS/RHS lines and bare labels, prefers lines starting "Ans"/"Answer"/"therefore"/"∴",
+    then lines like "x = 3", then the last line with a number; takes the last number after the last "=" on that
+    line (the last number on it when there is no "="). ``ambiguous`` is True when the choice between
     several different numbers was a guess.
     """
     prepared = _prep_numbers(text)
     lines = [ln for ln in prepared.splitlines() if _numbers(ln)]
     if not lines:
         return None, False
+    lines = [ln for ln in lines if not _NOT_ANSWER_LINE_RE.match(ln)] or lines
     answer_lines = [ln for ln in lines if _ANSWER_LINE_RE.match(ln)]
     var_lines = [ln for ln in lines if _VAR_LINE_RE.match(ln)]
     group = answer_lines or var_lines
@@ -237,7 +248,10 @@ def _numeric(q: NumericQuestion, answer: str) -> RuleResult:
     if value is None:
         return RuleResult(0.0, ["Could not read a number from the answer."])
     uncertain = [f"more than one number in the answer (read {fmt_mark(value)})"] if ambiguous else []
-    if abs(value - q.answer) <= q.tolerance + 1e-9:
+    within = abs(value - q.answer) <= q.tolerance + 1e-9
+    if not within and any(abs(n - q.answer) <= q.tolerance + 1e-9 for n in _numbers(answer)):
+        uncertain.append(EXPECTED_IN_WORKING)
+    if within:
         if q.tolerance > 0:
             msg = f"Correct: {fmt_mark(value)} is within ±{fmt_mark(q.tolerance)} of {fmt_mark(q.answer)}."
         else:

@@ -112,7 +112,7 @@ def test_whole_page_normalises_messy_output(key: AnswerKey) -> None:
   {"question_id": "q1", "text": "  N ", "legible": true, "confidence": "0.9", "page": 1, "bbox": [0.1, 0.2, 0.5, 0.1],
    "extra": "ignored"},
   {"question_id": "Q2", "text": "?", "legible": true, "confidence": 0.97},
-  {"question_id": "Q3", "text": "x = 3", "legible": true, "confidence": 1.7, "page": 2, "bbox": [0.9, 0.5, 0.3, 0.2]},
+  {"question_id": "Q3", "text": "x = 3", "legible": true, "confidence": 1.0, "page": 2, "bbox": [0.9, 0.5, 0.3, 0.2]},
   {"question_id": "Q4", "text": "[blank]", "legible": true, "confidence": -0.3},
   {"question_id": "Q6", "text": "50 km/h", "legible": "false", "confidence": "high",
    "bbox": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.1, "page": 1}},
@@ -231,5 +231,5 @@ def test_crops_replay_key_and_prompt_version(key: AnswerKey) -> None:
     r1 = prompts.transcribe_crops_request(key, crops, replay_key="k")
     assert r1.metadata["replay_key"] == "k" and r1.metadata["step"] == "transcribe"
     assert "replay_key" not in prompts.transcribe_crops_request(key, crops).metadata
-    assert prompts.PROMPT_VERSION == "2026-12-25.1"
+    assert prompts.PROMPT_VERSION == "2026-12-25.2"
     assert r1 == prompts.transcribe_crops_request(key, crops)  # metadata not compared

@@ -15,15 +15,22 @@ from scriptmark.models import BBox
 
 BLANK_TOKENS = frozenset({"", "-", "–", "—", "?", "[blank]", "(blank)", "n/a", "[no answer]"})
 """Placeholders meaning "nothing written". Real words such as "none" or "Na" are answers and are kept."""
+MERGED_NOTE = "The model returned separate parts for this answer; they were joined."
+"""Note on a transcription built from several entries for one question id (flagged for review)."""
 ILLEGIBLE_TOKENS = frozenset({"[illegible]", "(illegible)", "illegible", "[unreadable]", "unreadable"})
 PIXEL_LIMIT = 1.5
 """Box coordinates above this are taken to be pixels (not normalised) and the box is discarded."""
 
 
 def coerce_confidence(value: Any, default: float = 0.0) -> float:
-    """Number or numeric string (``"0.9"``, ``"90%"``) clamped to [0, 1]; anything else → ``default``."""
+    """Confidence in [0, 1] from a number or numeric string (``"0.9"``, ``"90%"``, ``85``).
+
+    Values in (1, 100] are taken to be percentages (a model ignoring the 0-1 schema); anything above 100 is junk
+    and counts as 0 (never as "fully confident"). Unparsable input → ``default``.
+    """
     if isinstance(value, bool) or value is None:
         return default
+    percent = False
     if isinstance(value, str):
         s = value.strip()
         percent = s.endswith("%")
@@ -31,15 +38,41 @@ def coerce_confidence(value: Any, default: float = 0.0) -> float:
             num = float(s.rstrip("%").strip())
         except ValueError:
             return default
-        if percent:
-            num /= 100.0
     elif isinstance(value, int | float):
         num = float(value)
     else:
         return default
     if math.isnan(num):
         return default
+    if percent:
+        num /= 100.0
+        return 0.0 if num > 1.0 else max(0.0, num)
+    if num > 100.0:
+        return 0.0
+    if num > 1.0:
+        num /= 100.0
     return min(1.0, max(0.0, num))
+
+
+_LEADING_NUMBER_RE = re.compile(r"^\s*([-+\u2212]?(?:\d+(?:\.\d+)?|\.\d+))")
+
+
+def coerce_award(value: Any) -> float | None:
+    """A mark from a number or a string that starts with one (``"1"``, ``"1 mark"``, ``"1/2"`` → 1); else ``None``.
+
+    For ``"a/b"`` the awarded part ``a`` is taken whatever ``b`` is, so ``"1/2"`` is one mark (a half-marks
+    reading would have to be written ``0.5``).
+    """
+    num = coerce_number(value)
+    if num is not None or not isinstance(value, str):
+        return num
+    m = _LEADING_NUMBER_RE.match(value.replace("\u2212", "-"))
+    if m is None:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:  # pragma: no cover - regex guarantees a float
+        return None
 
 
 def coerce_number(value: Any) -> float | None:
@@ -88,12 +121,16 @@ def coerce_str(value: Any) -> str:
     return str(value).strip()
 
 
-def coerce_page(value: Any, page_count: int) -> int | None:
-    """1-based page label from the model → 0-based index clamped into range; ``None`` if unusable."""
+def coerce_page(value: Any, page_count: int, *, zero_based: bool = False) -> int | None:
+    """Page label from the model → 0-based index; ``None`` when missing/out of range (never clamped).
+
+    Labels are 1-based unless ``zero_based``. A missing label is only trusted on one-page scripts.
+    """
     num = coerce_number(value)
     if num is None:
         return 0 if page_count == 1 else None
-    return min(page_count, max(1, int(num))) - 1
+    index = int(num) - (0 if zero_based else 1)
+    return index if 0 <= index < page_count else None
 
 
 def coerce_bbox(value: Any, page: int = 0) -> BBox | None:
