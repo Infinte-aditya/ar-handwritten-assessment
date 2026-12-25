@@ -17,6 +17,8 @@ dependencies = [
     "httpx>=0.28",
     "pyyaml>=6.0",
     "flet>=1.2",
+    "flet-desktop>=1.2",
+    "flet-web>=1.2",
 ]
 
 [project.optional-dependencies]

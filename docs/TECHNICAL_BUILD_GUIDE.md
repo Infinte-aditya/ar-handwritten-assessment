@@ -1,205 +1,69 @@
-# Technical Build Guide: Kepler + Ollama Integration
+# Technical Guide
 
-## Project: AR-Assisted Assessment of Handwritten Examination Scripts
+How ScriptMark is put together, and how to extend it. For the reasoning behind the design see
+[superpowers/specs/2026-12-25-grading-engine-design.md](superpowers/specs/2026-12-25-grading-engine-design.md).
 
----
+> This guide replaces the earlier Kepler + Ollama build note. A local Ollama server still works: it exposes an
+> OpenAI-compatible API, so run it with `SCRIPTMARK_PROVIDER=openai-compatible`,
+> `SCRIPTMARK_BASE_URL=http://localhost:11434/v1` and `SCRIPTMARK_MODEL=<a vision model>`.
 
-## Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Kepler Platform (SDLC)                        │
-│  Auto-pilot: Discover → Plan → Build → Verify → Deliver         │
-└─────────────────────────────────────────────────────────────────┘
-                              ↕
-              ┌─────────────────────────────────┐
-              │  Ollama (local vision model)   │
-              │  gemma3:12b — no API costs     │
-              │  runs on your machine          │
-              └─────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────────┐
-│                    AR Frontend (Three.js + WebXR)                │
-│  • Camera capture via WebRTC                                     │
-│  • 3D overlays for correct answers                               │
-│  • Real-time feedback indicators                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Build Steps with Kepler + Ollama
-
-### Step 1: Ollama Setup
-
-Install Ollama on your machine and pull the free vision model:
-
-```bash
-# Install Ollama
-curl -fsSL https://ollama.com/install.sh | sh
-
-# Pull Gemma 3 12B vision model (free, runs locally)
-ollama pull gemma3:12b
-
-# Verify it's running
-ollama list
-```
-
-### Step 2: Connect Ollama to Kepler
-
-1. Open Kepler → Settings → Models
-2. Pick `ollama` as the provider
-3. Choose `gemma3:12b` from pulled models
-4. Press "Test connection"
-5. Verify the model appears in Kepler's model list
-
-### Step 3: Register for Hackathon & Get Kepler Key
-
-1. Go to: https://kepler.aichargelabs.com/hackathon/
-2. Register free entry
-3. Verify your email
-4. Your Kepler licence key arrives by email
-5. Paste key into Kepler → Activate licence
-
-### Step 4: Build Your Project in Kepler
-
-Create a new project pointing Kepler at your local folder:
+## Data flow
 
 ```
-mkdir ar-handwritten-assessment
-cd ar-handwritten-assessment
-# Point Kepler at this folder
+pages (paths/bytes)
+  │ imaging.preprocess.load_image        EXIF orientation, 16-bit → 8-bit, HEIC rejected with advice
+  ▼
+GradingEngine.grade_script(key, pages, mode="auto")
+  │ imaging.sheets.detect_sheet          ArUco DICT_4X4_50 ids 0-3 + QR "SM1|layout_fp|page|content_fp"
+  │   ├─ all pages detected ─► template mode: crop_questions() per box (name box excluded)
+  │   ├─ none detected      ─► whole-page mode: redact.blank_header() on every page
+  │   └─ looks like a sheet but unlocated ─► nothing uploaded, all questions flagged, "retake photo"
+  ▼
+pipeline.transcribe.Transcriber          one structured-JSON call: text, final_answer, confidence, legible, bbox
+  ▼
+pipeline.grade.grade_question            rules.grade_rule (exact/numeric/choice/keywords) or rubric call
+  ▼
+pipeline.review.apply_review_flags       needs_review + teacher-readable reasons
+  ▼
+ScriptResult  ──► store.SessionStore (SQLite + scans + audit) ──► ui / export / evaluation
 ```
 
-Tell Kepler (via Co-pilot mode) what to build:
+## Key contracts
 
-> "Create an AR app for handwritten exam script assessment with:
-> - Camera input using WebRTC/WebXR
-> - Handwriting extraction using Ollama gemma3:12b
-> - Three.js 3D overlay showing correct answers
-> - Teacher dashboard for viewing class results
-> - Student view showing graded paper in AR"
+- `models.py` is the shared vocabulary. Engine output (`QuestionGrade`) never changes when a teacher acts; the
+  teacher's decision is an `Override` and `ScriptResult.final_mark()` combines them.
+- `llm.base.Provider.complete_json(LLMRequest) -> LLMResponse` is the only thing the pipeline knows about models.
+  Providers retry transient failures themselves and raise `ProviderError` subclasses when they give up.
+- `CachingProvider` wraps any provider: `readwrite` (cache), `replay` (offline demo), `write` (record).
+  Replay files are keyed by `metadata["replay_key"]` (hash of the original photo bytes, prompt version, question
+  ids), so recordings replay on any machine even if JPEG encoding differs.
+- `SessionStore.set_override(...)` has merge semantics: omitted fields keep their values. `update_script(...)`
+  re-reads inside a transaction and never overwrites the teacher's overrides on other questions.
 
-Kepler will:
-1. **Discover** your project folder and structure
-2. **Plan** the architecture (steps + risks)
-3. **Build** React components + Three.js scenes + API routes
-4. **Verify** tests camera permissions & image uploads in real browser
-5. **Deliver** pull request with explanation
+## Extending
 
-### Step 5: Iterate with Ollama (Unlimited, Free)
+**A new marking scheme:** add a Pydantic question type to `models.Question`, a branch in `rules.grade_rule` (or a
+model prompt in `pipeline/prompts.py` + parser in `pipeline/grade.py`), and tests in `tests/test_rules.py`.
 
-Since Ollama runs locally with no daily limits, use it freely to:
-- Test different vision prompts for handwriting recognition
-- Compare OCR accuracy across sample images
-- Fine-tune AR overlay responses
-- Iterate without consuming Kepler's 4 run allowance
+**A new provider:** if it speaks the OpenAI chat API, use `openai-compatible` — no code. Otherwise implement
+`Provider` in `llm/<name>.py` using the retry helper in `llm/openai_compat.py`, register it in
+`llm/factory.py` and `config.Settings`, and test it with `httpx.MockTransport`.
 
----
+**Changing a prompt:** bump `PROMPT_VERSION` in `pipeline/prompts.py` (it invalidates replay keys), re-record the
+demo (`scriptmark batch ... --record demo/recordings`), and re-run `scriptmark eval` to compare.
 
-## Ollama Vision Model Selection
+## Testing
 
-| Model | Size | Best For | Notes |
-|-------|------|----------|-------|
-| gemma3:12b | ~7GB | Handwriting + general vision | Recommended default |
-| gemma3:27b | ~17GB | Complex handwriting | Slower, more accurate |
-| qwen3.5:9b | ~6GB | Coding + vision | Good alternative |
+- `pytest` — about 460 tests, no network. Photo robustness tests synthesise perspective, rotation, low light and
+  noise from rendered sheets (`tests/imaging/_synth.py`).
+- `tests/fakes.FakeProvider` scripts model responses for pipeline tests.
+- Live model tests are marked `@pytest.mark.live` and run only with `SCRIPTMARK_LIVE_TESTS=1`.
+- `scripts/make_demo_data.py` regenerates the synthetic scans (deterministic seed); `demo/golden/golden.json`
+  holds the true transcriptions and teacher marks for `scriptmark eval`.
 
-Run multiple models side-by-side:
-```bash
-ollama pull gemma3:27b
-ollama pull qwen3.5:9b
-```
+## AR roadmap
 
-Switch between them in Kepler Settings → Models → Choose model.
-
----
-
-## Kepler Run Allowance Management
-
-You get **4 runs** during the hackathon. Use them strategically:
-
-| Run | Purpose | Stage |
-|-----|---------|-------|
-| 1 | Project scaffolding | Discover → Plan → Build |
-| 2 | Core AR overlay | Build → Verify → Deliver |
-| 3 | Vision model integration | Build → Verify → Deliver |
-| 4 | Final polish & submission | Verify → Deliver |
-
-**Strategy**: Do unlimited experimentation with Ollama locally, then use Kepler runs for verified production builds.
-
----
-
-## AR + Handwriting Vision Stack
-
-### Camera Capture
-- **WebRTC** — Access device camera from browser
-- **WebXR** — AR overlay rendering in browser
-- **Three.js** — 3D scene management
-
-### Vision Processing
-- **Ollama gemma3:12b** — Local handwriting recognition
-- **Prompt template**: "Extract handwritten text from this image. Identify each answer and mark correct/incorrect against the provided answer key."
-
-### AR Overlay
-- **Three.js** — Floating 3D text over paper regions
-- **Color coding** — Green (correct), Red (incorrect), Yellow (uncertain)
-- **Annotations** — Teacher comments attached to specific handwriting areas
-
----
-
-## Winning Strategy for Hackathon
-
-### 1. Use Ollama to Pre-Build Everything
-- Develop all logic locally with Ollama (unlimited runs)
-- Test prompts, model responses, AR overlay text
-- Only use Kepler runs for final verified builds
-
-### 2. Co-pilot Mode
-- Review Kepler's plan before any build stage
-- Approve each step — keeps you in control
-- Learn from each stage for your college project report
-
-### 3. Documentation for College Project
-- Kepler auto-generates READMEs and API docs
-- Activity feed shows your development process
-- PR history = version control evidence for thesis
-- Testing screenshots from Verify stage = quality proof
-
-### 4. Submission Requirements (Judging)
-- Public GitHub repository ✅ (already created)
-- LinkedIn post with project summary
-- Instagram reel with project demo
-- Short story about what you made
-
----
-
-## File Structure
-
-```
-ar-handwritten-assessment/
-├── README.md
-├── docs/
-│   ├── PROJECT_SUMMARY.md
-│   └── TECHNICAL_BUILD_GUIDE.md
-├── src/
-│   ├── components/      # React UI components
-│   ├── vision/          # Ollama integration code
-│   ├── ar/              # Three.js AR overlays
-│   ├── api/             # Backend routes
-│   └── utils/           # Helpers
-├── package.json
-└── vite.config.js
-```
-
----
-
-## Next Immediate Steps
-
-1. **Install Ollama** → `curl -fsSL https://ollama.com/install.sh | sh`
-2. **Pull vision model** → `ollama pull gemma3:12b`
-3. **Register Kepler hackathon** → Get your free licence key
-4. **Connect Ollama to Kepler** → Settings → Models → ollama/gemma3:12b
-5. **First Kepler run** → Build AR camera capture + vision integration
-6. **Iterate locally** → Use Ollama unlimited for refinement
-7. **Submit** → GitHub repo + LinkedIn post + Instagram reel
+The template sheet's four ArUco markers give a homography from the paper to the camera image. The live AR overlay
+(Milestone 4) runs `detect_sheet`'s marker step per camera frame and projects each question's `BBox` — already
+computed by the engine — onto the paper, drawing the same colours as `imaging/overlay.py`. The glasses path uses the
+same anchors.

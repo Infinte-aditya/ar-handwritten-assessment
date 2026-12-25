@@ -18,20 +18,18 @@ An AR-assisted platform that:
 
 ## Technical Architecture
 
-### Frontend (React + Three.js)
-- WebXR for AR rendering
-- Camera access via WebRTC
-- Interactive UI for exam capture
+### Review app (Python + Flet)
+- Desktop app for teachers: load answer key, photograph scripts, review and approve marks
+- Runs on an ordinary laptop; works offline in demo mode
 
-### Vision Processing (Python + Ollama)
-- Handwriting recognition
-- Text extraction from images
-- Comparison with answer keys
+### Vision processing (Python + hosted multimodal model)
+- Printed answer sheets with ArUco corner markers and a QR code; whole-page photos also supported
+- Two stages: exact handwriting transcription, then marking (rules for objective questions, rubric for essays)
+- Provider-agnostic: NVIDIA NIM, OpenRouter, OpenAI, Anthropic, or any OpenAI-compatible server (incl. Ollama)
 
-### AR Overlay (Three.js)
-- Real-time 3D overlays
-- Annotation of incorrect answers
-- Visual feedback indicators
+### AR overlay
+- Today: annotated page images (green / amber / red / purple boxes with marks)
+- Next: live overlay on the phone camera anchored to the sheet's markers; AR-glasses path on the same anchors
 
 ## Key Innovation
 The integration of cutting-edge vision models with AR creates an immersive learning experience that transforms traditional exam assessment.

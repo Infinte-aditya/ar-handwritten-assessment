@@ -1,156 +1,135 @@
-# AR-Assisted Assessment of Handwritten Examination Scripts
+# ScriptMark — AR-Assisted Assessment of Handwritten Examination Scripts
 
-An AR system that helps educators evaluate handwritten exam scripts faster. The examiner looks at the paper through AR glasses and sees marks, corrections and feedback anchored directly to each answer.
+ScriptMark helps teachers mark handwritten exam scripts faster without giving up control. A teacher photographs
+a student's pages. A vision model reads the handwriting, and ScriptMark suggests a mark for every question with
+a confidence score and a reason. The teacher reviews the suggestions in a desktop app, fixes anything the AI
+misread, and approves the final marks.
 
-> **Status:** early prototype — the text-based marking logic runs in the terminal (`prototype/`). Vision and AR are not implemented yet (see [Roadmap](#roadmap)).
+> **Status:** grading engine, CLI and Flet review app are working (offline demo mode included). Live AR overlay
+> and AR-glasses rendering are the next milestones — the printed answer sheets already carry the corner markers
+> they will anchor to. See [docs/FEATURES.md](docs/FEATURES.md).
 
 ## How it works
 
-1. **Capture** — a camera views the handwritten answer sheet.
-2. **Understand** — a frontier multimodal model with vision and reasoning reads each answer, compares it against the answer key, and proposes a mark with a confidence score and short justification.
-3. **Overlay** — results are rendered in AR, anchored to the question regions on the paper: green (correct), amber (partial/uncertain), red (incorrect), with inline comments.
-4. **Confirm** — the examiner reviews, adjusts, and approves. Final marks remain a human decision.
+```
+ phone photo ─► find the page ─► read the handwriting ─► mark each answer ─► teacher reviews ─► export
+               (ArUco markers     (vision model,          (exact rules for     (approve / edit,
+                or whole page)     exact transcription)    objective Qs; AI     every change in
+                                                           rubric for essays)   an audit trail)
+```
 
-### Demo vs. target device
+1. **Two stages, not a black box.** The model first writes down *exactly* what the student wrote. Objective
+   questions (exact answer, number with tolerance, multiple choice, key points) are then marked by deterministic
+   rules, so the same text always gets the same mark. Open-ended questions are marked by the model against the
+   teacher's rubric, criterion by criterion, with a quoted piece of evidence for each.
+2. **Printed answer sheets (recommended).** `scriptmark sheet` makes a PDF with four corner markers, a QR code and
+   one box per question. ScriptMark straightens the photo and cuts out each box, so the model sees only the
+   answers. **The name/roll-number box is never sent to the AI.** Ordinary paper also works (whole-page mode,
+   with the top of each page blanked before upload).
+3. **Flags, not silent guesses.** Low reading confidence, illegible or missing answers, answers with several
+   numbers or several options, a model that did not follow the rubric, an unreadable exam code — each one
+   flags the question for review with a reason the teacher can read.
+4. **Teacher decides.** Suggestions and teacher decisions are stored separately; every change is written to an
+   append-only audit trail (model mark vs. final mark), which is also the data for the accuracy evaluation.
 
-- **Demo (now):** a phone or webcam camera plus a screen showing the overlays. This stands in for the glasses' camera and display.
-- **Real use case (target):** **AR glasses**, where the camera sees the paper in the examiner's field of view and the overlays appear in the lenses on the physical script — hands-free, no phone, no screen.
+## Quick start
 
-The phone demo exists to validate the pipeline before glasses hardware is involved.
-
-## AI model
-
-We use a **hosted, high-capability multimodal model** (strong vision + reasoning) rather than a local model. It is accurate enough for handwritten answers and reasoning-heavy subjects, and stays cost-efficient because each script is only a handful of images.
-
-Design rules to keep it cheap and safe:
-
-- Send **cropped question regions**, not full pages, wherever possible.
-- **No student PII** in prompts — names, roll numbers and IDs are redacted before upload.
-- **Structured output** (per-question mark, confidence, rationale) so results are predictable and easy to render in AR.
-- The backend is **provider-agnostic**: any vision model with a JSON output mode can sit behind the same interface, so we can switch models on accuracy/cost.
-
-## Problem
-
-- Manual grading of handwritten exams is slow and inconsistent.
-- Students wait days or weeks for feedback.
-- Existing OCR tools struggle with handwriting, diagrams and partial credit.
-
-## What makes it useful
-
-- **AR glasses-first workflow** — the examiner keeps their hands on the paper and their eyes on the script.
-- **Grading assist, not grading automation** — every mark carries a confidence score and evidence, and the human is always in the loop.
-- **Explainable marks** — each overlay shows why a mark was given, which doubles as student feedback.
-- **Privacy-conscious pipeline** — redaction before upload and local-only retention of original scans.
-
-## Tech stack (proposed)
-
-| Layer | Choice |
-|-------|--------|
-| Frontend | React |
-| AR rendering | Three.js; WebXR / marker tracking for anchoring (glasses target) |
-| Camera | WebRTC for the phone/webcam demo |
-| AI | Hosted multimodal model with vision + reasoning (provider-agnostic) |
-| Backend | API service that handles redaction, model calls, answer keys and results |
-
-## Terminal prototype
-
-A no-vision, no-AR prototype lives in `prototype/`. It marks plain-text answers against an answer key (correct answers + marking scheme) and prints a score per question plus a total.
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-python3 prototype/marker.py --key prototype/answer_key.json --answers prototype/answers.json
-python3 prototype/marker.py --key prototype/answer_key.json --interactive
-python3 prototype/marker.py --key prototype/answer_key.json --json < answers.txt
-python3 -m unittest discover -s prototype -p 'test_*.py'
+uv venv && uv pip install -e ".[dev]"
+
+# Desktop app (demo mode is used automatically when no API key is set and demo/recordings exists)
+.venv/bin/scriptmark app
+
+# Command line
+.venv/bin/scriptmark sheet --key demo/keys/science_quiz.json --out sheets.pdf          # printable answer sheets
+.venv/bin/scriptmark grade --key demo/keys/science_quiz.json demo/scans/sana/page_*.jpg --annotate out/
+.venv/bin/scriptmark batch --key demo/keys/science_quiz.json --scans demo/scans --out results/
+.venv/bin/scriptmark eval  --key demo/keys/science_quiz.json --golden demo/golden --out report.md
+.venv/bin/scriptmark text  --key demo/keys/science_quiz.json --answers answers.txt   # typed answers, no AI
 ```
 
-### Batch grading
+Add `--offline` to any command to replay the recorded model responses in `demo/recordings` (no network, no key).
 
-Grade a whole class at once from a CSV file or a directory of student answer files.
+### Choosing a model
+
+ScriptMark works with any vision model that speaks the OpenAI chat API, plus Anthropic's API.
+
+| `SCRIPTMARK_PROVIDER` | Key variable | Default model |
+|---|---|---|
+| `nvidia` (default) | `NVIDIA_API_KEY` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| `openrouter` | `OPENROUTER_API_KEY` | `google/gemini-2.5-flash` |
+| `openai` | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
+| `openai-compatible` | `SCRIPTMARK_API_KEY` + `SCRIPTMARK_BASE_URL` | set `SCRIPTMARK_MODEL` |
+
+Other settings: `SCRIPTMARK_MODEL`, `SCRIPTMARK_DATA_DIR` (database, scans, cache), `SCRIPTMARK_MAX_CONCURRENCY`,
+`SCRIPTMARK_TIMEOUT`, `SCRIPTMARK_REPLAY_DIR`, `SCRIPTMARK_RECORD=1` (save responses for later offline replay).
+Responses are cached on disk, so grading the same script twice costs nothing.
+
+## Answer keys
+
+JSON or YAML. Each question has an `id`, `prompt`, `marks`, a `scheme`, and optional `answer_lines` (box height on
+the printed sheet).
+
+| Scheme | Fields | Marked by |
+|---|---|---|
+| `exact` | `answer`, `accept` list | rules — normalised text match (Unicode-aware) |
+| `numeric` | `answer`, `tolerance`, `unit` | rules — the student's *final* answer within tolerance |
+| `choice` | `answer` (letter), `accept`, `options` | rules — letter or option text; several options → 0 + flag |
+| `keywords` | `key_points: [{point, keywords, marks}]` | rules — partial credit per key point; negation flagged |
+| `rubric` | `criteria: [{id, description, marks}]`, `model_answer`, `guidance` | AI — per criterion, with evidence |
+
+See [demo/keys/science_quiz.json](demo/keys/science_quiz.json).
+
+## Project layout
+
+```
+src/scriptmark/
+  models.py        domain types (answer key, transcription, grade, override, audit event)
+  key.py, rules.py answer keys and deterministic marking
+  imaging/         photo loading, answer-sheet generation + detection, redaction, mark overlay
+  llm/             provider clients (OpenAI-compatible, Anthropic), retries, cache, offline replay
+  pipeline/        prompts, transcription, grading, review flags, GradingEngine
+  store.py         SQLite store: assessments, scripts, scans, overrides, audit trail
+  export.py        class CSV, summary, printable feedback, annotated pages
+  evaluation.py    accuracy vs. teacher marks (CER, agreement, MAE, QWK, flag precision)
+  cli.py           `scriptmark` command
+  ui/              Flet desktop app (controller is UI-free and unit-tested)
+demo/              demo key, printable sheets, synthetic scans, golden teacher marks, recordings
+scripts/           make_demo_data.py (regenerates the synthetic demo scans)
+tests/             unit + integration tests (no network)
+docs/              design spec, implementation plan, feature roadmap, evaluation reports
+```
+
+## Development
 
 ```bash
-# From a CSV (first column = student name, remaining = question IDs)
-python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv
-
-# With JSON output
-python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --json
-
-# Export detailed per-question marks to CSV
-python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --out results.csv
-
-# From a directory of answer files (one file per student, .json or .txt)
-python3 prototype/marker.py --key prototype/answer_key.json --batch /path/to/answers_dir
+.venv/bin/pytest --cov          # tests + coverage
+.venv/bin/ruff check src tests scripts && .venv/bin/ruff format --check src tests scripts
+.venv/bin/mypy
+SCRIPTMARK_WEB_PORT=8550 .venv/bin/python -m scriptmark.ui.app    # run the app in a browser
 ```
 
-Output includes per-student summary, class average/highest/lowest, and per-question average marks.
+CI runs all of this on Python 3.11 and 3.13 (Linux) and 3.13 (Windows).
 
-**Answer key format** — JSON with `title` and a `questions` list. Each question has `id`, `prompt`, `marks` and `scheme`:
+## Privacy
 
-| Scheme | Extra fields | How it marks |
-|--------|--------------|--------------|
-| `exact` | `answer`, optional `accept` list | Full marks if normalised answer equals an accepted answer |
-| `numeric` | `answer`, optional `tolerance` | Full marks if the number in the answer is within tolerance |
-| `choice` | `answer` (option letter), optional `accept` list | Full marks for the letter or accepted option text |
-| `keywords` | `key_points` list of `{point, keywords, marks}` | Partial credit per key point whose keyword appears |
-
-**Answers input** — a JSON object (`{"Q1": "answer", ...}`) or list of `{id, answer}`, a text file with one `Q1: answer` per line, or `--interactive` prompts.
-
-### Vision model grading (experimental)
-
-Use a hosted multimodal model (OpenRouter, OpenAI, Anthropic) for grading. Requires `VISION_API_KEY` environment variable.
-
-```bash
-# Single student with vision grading (falls back to local if no images)
-export VISION_API_KEY=your_key_here
-python3 prototype/marker.py --key prototype/answer_key.json --vision < answers.txt
-
-# Specify provider and model
-VISION_API_KEY=key python3 prototype/marker.py --key prototype/answer_key.json --vision --vision-provider openrouter --vision-model openai/gpt-4o-mini < answers.txt
-
-# Batch grading with vision
-VISION_API_KEY=key python3 prototype/marker.py --key prototype/answer_key.json --batch prototype/class_answers.csv --vision
-```
-
-Supported providers: `openrouter` (default), `openai`, `anthropic`.
-
-> **Note:** Current implementation uses a text fallback for grading. Full image-based grading requires sending base64-encoded question images to the vision model (see `vision_client.py`).
-
-## Repository structure
-
-```
-ar-handwritten-assessment/
-├── README.md
-├── docs/
-│   ├── PROJECT_SUMMARY.md      # problem, timeline, success metrics
-│   ├── TECHNICAL_BUILD_GUIDE.md # build note (still references the earlier Ollama setup)
-│   └── FEATURES.md             # project feature roadmap
-└── prototype/
-    ├── marker.py               # terminal marker CLI (stdlib Python only)
-    ├── vision_client.py        # provider-agnostic vision model client
-    ├── answer_key.json         # sample key showing all four marking schemes
-    ├── answers.json            # sample student answers
-    ├── class_answers.csv       # sample batch grading input (5 students)
-    └── test_marker.py          # unit + CLI tests (30 tests)
-```
-
-## Roadmap
-
-| Phase | Deliverable |
-|-------|-------------|
-| 1. Setup | Repo cleanup, project scaffolding, model API integration test |
-| 2. Vision | Answer-key format + per-question grading prompt with structured output |
-| 3. Overlay | 2D overlay on captured image (phone/webcam demo) |
-| 4. AR | Anchoring overlays to the paper; glasses-ready rendering path |
-| 5. Evaluation | 15–20 real sample scripts scored by a teacher vs. the model; report agreement, accuracy and time saved |
-| 6. Documentation | Final report, demo video, submission post |
+- Template sheets: only the answer boxes are uploaded; the name box never leaves the computer.
+- Whole-page photos: the top of every page is blanked before upload; a page that looks like a template sheet but
+  whose markers can't be found is **not** uploaded at all (the teacher is asked to retake the photo).
+- The prompt tells the model never to transcribe a student's own name, roll number or signature.
+- Scans, marks and the audit trail stay in a local SQLite database (`SCRIPTMARK_DATA_DIR`).
+- API keys are read from the environment or typed into the app (kept in memory only), and never logged.
 
 ## Evaluation
 
-The project's core question is not "does it run" but "is it right enough to help". We will measure:
-
-- Mark agreement with a teacher's grading on a held-out set of scripts
-- Recognition accuracy on handwriting per question
-- Time per script with and without the system
-- Examiner-rated usefulness of the AR overlay
+The question that matters is "is it right enough to help?". `scriptmark eval` compares the engine's suggestions
+with a teacher's marks: transcription error (CER), exact mark agreement, within-half-mark agreement, MAE,
+quadratic-weighted kappa, how often it flags for review and how often those flags were right, cost and latency.
+Reports live in [docs/evaluation/](docs/evaluation/). The bundled set is synthetic; the pilot replaces it with
+real scripts marked by a teacher.
 
 ## Links
 

@@ -2,79 +2,66 @@
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned
 
-## Current state
+Target: final-year project submission (≈ March 2027) with a pilot at one school.
 
-- ✅ Terminal marking prototype (`prototype/marker.py`): text answers graded against a JSON answer key with four schemes (`exact`, `numeric`, `choice`, `keywords`), per-question feedback, totals and grade bands, JSON output, interactive/stdin modes, 13 tests.
-- ✅ Batch grading with CSV export: `--batch` (directory or CSV), `--out` CSV, class summary with averages, per-question stats (23 tests).
+## Milestone 1 — Answer keys ✅
 
-## Milestone 1 — Answer key and input pipeline
+- ✅ JSON and YAML answer keys, validated with readable errors (`scriptmark.key`)
+- ✅ Five schemes: `exact`, `numeric` (final answer, tolerance, units), `choice`, `keywords`, `rubric` (AI-marked)
+- ✅ Unicode-aware matching (accents, non-Latin scripts), atomic saves
+- ⬜ Answer-key editor in the app (today: edit the JSON/YAML file)
+- ⬜ Negative marking / bonus marks; "any two of" key points
 
-- ✅ JSON answer key format with four marking schemes
-- ✅ Answer key validation with clear error messages
-- ⬜ YAML / TOML answer key support
-- ⬜ CSV/TSV answer key import and export
-- ⬜ Interactive answer key builder wizard
-- ⬜ Batch answers input: one CSV row per student or one file per student
-- ⬜ Duplicate/invalid question detection and key lint command
-- ⬜ Negative marking / bonus options
+## Milestone 2 — Grading engine ✅
 
-## Milestone 2 — Multimodal grading
+- ✅ Two-stage pipeline: exact transcription → rules (objective) or rubric grading (open-ended)
+- ✅ Printable answer sheets with ArUco markers + QR; robust detection (angle, rotation, dim light, 12 MP photos)
+- ✅ Whole-page mode for ordinary paper
+- ✅ Privacy: name box never uploaded; header blanking; unlocated sheets never uploaded
+- ✅ Provider-agnostic clients (NVIDIA NIM, OpenRouter, OpenAI, Anthropic, any OpenAI-compatible URL)
+- ✅ Retries with backoff, timeouts, truncated/draft-JSON rejection, API-key validation
+- ✅ Disk cache; record/replay for an offline demo (machine-independent replay keys)
+- ✅ Review flags with teacher-readable reasons; marks always clamped to the question maximum
+- ✅ Teacher-corrected transcription → instant re-mark
+- ⬜ Rule-vs-model cross-check on objective questions (second opinion)
+- ⬜ Per-question model routing (cheap model for short answers, strong model for essays)
 
-- ⬜ Provider-agnostic hosted vision + reasoning model client (config via environment)
-- ⬜ OCR/handwriting extraction into per-question answer text
-- ⬜ Image preprocessing: crop, rotate, deskew, page detection
-- ⬜ Model-assisted rubric grading for open-ended answers
-- ⬜ Structured model output: mark, confidence, rationale
-- ⬜ PII redaction (name, roll number, ID) before upload
-- ⬜ Cost and token tracking, request caching, retry logic
-- ⬜ Recorded fixtures so tests run offline without network
+## Milestone 3 — Review workflow ✅
 
-## Milestone 3 — Review and grading workflow
+- ✅ Flet desktop app: Assessment · Grade · Review · Results · Settings
+- ✅ Review queue: "next needing review", "approve all confident", keyboard shortcuts (A, N)
+- ✅ Teacher overrides with merge semantics; append-only audit trail (model mark vs. final mark)
+- ✅ Annotated page images (green/amber/red/purple boxes + marks) — the 2D precursor of the AR overlay
+- ⬜ Batch grading from the app (folder of scans → whole class)
+- ⬜ Undo for the last teacher action
 
-- ✅ Single-student grading report (per question + total)
-- ✅ Batch grading of a class with class summary and CSV export
-- ⬜ Human-in-the-loop review: approve, adjust marks, add comments
-- ⬜ Missing/invalid answer detection and warnings
-- ⬜ Audit trail of model marks vs. teacher overrides
+## Milestone 4 — Camera and AR overlay ⬜ (next)
 
-## Milestone 4 — Camera and AR overlay
+- ⬜ Live phone-camera view: detect the sheet's markers per frame, project marks onto the paper in real time
+- ⬜ Capture straight from the camera inside the app (no separate photo step)
+- ⬜ AR-glasses rendering path (WebXR / device SDK) using the same marker anchors
 
-- ⬜ Webcam/phone camera capture UI (demo path)
-- ⬜ Paper corner detection and alignment
-- ⬜ 2D/3D overlay of marks anchored to question regions
-- ⬜ Marker/image-tracking prototype (WebXR or MindAR)
-- ⬜ AR glasses rendering path and device integration (target use case)
+## Milestone 5 — Reports ✅ / ⬜
 
-## Milestone 5 — Teacher dashboard and reports
+- ✅ Class CSV, summary statistics, printable per-student feedback (HTML/Markdown), export bundle
+- ⬜ PDF feedback sheets, per-question difficulty analysis charts in the app
 
-- ⬜ Web dashboard: class overview, per-question statistics, score distribution
-- ⬜ Student feedback sheet generation (Markdown/PDF)
-- ⬜ Analytics: averages, pass rate, grading time saved
-- ⬜ Export class results to spreadsheet
+## Milestone 6 — Evaluation 🚧
 
-## Milestone 6 — Evaluation and quality
+- ✅ Evaluation harness: CER, exact / within-half agreement, MAE, QWK, flag rate and precision, cost, latency
+- ✅ Synthetic golden set (6 scripts) for regression testing
+- ⬜ 15–20 real scripts marked by a teacher (pilot) → accuracy and time-saved report
+- ⬜ Model comparison on the real set (accuracy vs. cost)
 
-- ⬜ Annotated sample scripts (golden dataset)
-- ⬜ Accuracy benchmark against teacher marks
-- ⬜ End-to-end test suite and CI pipeline
-- ⬜ Latency and cost benchmark per script
+## Milestone 7 — Quality and deployment
 
-## Milestone 7 — Deployment and security
-
-- ⬜ Backend API (FastAPI) with containerized deployment
-- ⬜ Authentication for teachers/students
-- ⬜ Privacy policy and data retention rules
-- ⬜ Lint + test CI checks on pull requests
+- ✅ src-layout package, ruff, mypy, pytest (≈ 94 % coverage), GitHub Actions CI (Linux + Windows)
+- ⬜ Packaged desktop installers (`flet build windows|macos|linux`)
+- ⬜ Data-retention setting (auto-delete scans after N days) and a privacy notice for the pilot
+- ⬜ Logins / multi-teacher sync (only if the pilot needs it)
 
 ## Milestone 8 — Documentation and submission
 
-- ⬜ Refresh `docs/TECHNICAL_BUILD_GUIDE.md` (remove old Ollama/Kepler framing)
+- ✅ Design spec and implementation plan (`docs/superpowers/`)
 - ⬜ Demo script and recorded walkthrough
-- ⬜ Final project report and submission post
-
-## Next up
-
-1. Hosted vision model provider client with structured output (Milestone 2)
-2. Image upload and preprocessing pipeline (Milestone 2)
-3. YAML/TOML answer key support (Milestone 1)
-4. Human-in-the-loop review: approve, adjust marks, add comments (Milestone 3)
+- ⬜ Final project report and submission
