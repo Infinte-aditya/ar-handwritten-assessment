@@ -42,7 +42,7 @@ class SettingsView:
             password=True,
             can_reveal_password=True,
             width=420,
-            helper="Kept in memory only. It is never saved to disk, so you will enter it again next time.",
+            helper="Kept in memory only; never saved to disk.",
             on_focus=self._focus,
             on_blur=self._blur,
         )
@@ -130,7 +130,7 @@ class SettingsView:
             self.api_key,
             ft.Column(
                 [
-                    ft.Text("Scripts marked at the same time", size=13),
+                    ft.Text("Questions marked at the same time", size=13),
                     ft.Row([ft.Container(self.concurrency, width=320), self.concurrency_text]),
                 ],
                 spacing=0,

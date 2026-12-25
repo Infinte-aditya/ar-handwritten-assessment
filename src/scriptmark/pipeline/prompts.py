@@ -178,7 +178,7 @@ def _question_list(questions: list[Question]) -> str:
 
 
 TRANSCRIBE_MAX_TOKENS = 16000
-RUBRIC_MAX_TOKENS = 1500
+RUBRIC_MAX_TOKENS = 4096
 
 
 def _template_tokens(answer_lines: int) -> int:

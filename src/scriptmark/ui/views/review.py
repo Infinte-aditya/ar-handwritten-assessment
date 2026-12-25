@@ -96,7 +96,16 @@ class QuestionCard:
             read_pills.append(t.pill("Hard to read", t.STATUS_COLOURS["partial"], icon=ft.Icons.VISIBILITY_OFF))
         if g.transcription.corrected_by_teacher:
             read_pills.append(t.pill("Corrected by you", ft.Colors.PRIMARY, icon=ft.Icons.EDIT))
-        parts.append(ft.Row([*read_pills, ft.Container(expand=True), self.remark], spacing=t.SPACE_S, wrap=True))
+        parts.append(
+            ft.Row(
+                [
+                    ft.Row(read_pills, spacing=t.SPACE_S, wrap=True, expand=True),
+                    self.remark,
+                ],
+                spacing=t.SPACE_S,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+        )
         parts.append(
             ft.Row(
                 [

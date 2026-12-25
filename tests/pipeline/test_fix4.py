@@ -219,7 +219,7 @@ def test_transcription_token_budgets(key: AnswerKey) -> None:
     assert prompts.transcribe_crops_request(long, {f"Q{i}": b"j" for i in range(1, 5)}).max_tokens >= 4000
     assert prompts.transcribe_whole_page_request(key, [b"1"] * 2).max_tokens == 7000
     assert prompts.transcribe_whole_page_request(key, [b"1"] * 9).max_tokens == 16000
-    assert prompts.rubric_request(q8(key), "x").max_tokens == 1500
+    assert prompts.rubric_request(q8(key), "x").max_tokens == prompts.RUBRIC_MAX_TOKENS
 
 
 # ------------------------------------------------------------------ M1 / M2 / M3 / M4
