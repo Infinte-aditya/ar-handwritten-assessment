@@ -6,6 +6,7 @@ background threads.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -18,7 +19,8 @@ import numpy as np
 
 import scriptmark
 from scriptmark.imaging.preprocess import ImageError, enhance, load_image
-from scriptmark.imaging.sheets import DetectedPage, crop_questions, detect_sheet
+from scriptmark.imaging.redact import DEFAULT_HEADER_FRACTION, blank_quad
+from scriptmark.imaging.sheets import DetectedPage, crop_questions, detect_sheet, looks_like_template
 from scriptmark.llm.base import Provider, ProviderError
 from scriptmark.models import (
     EPS,
@@ -44,6 +46,34 @@ ProgressFn = Callable[[str, float], None]
 READING = "Reading handwriting"
 MARKING = "Marking"
 DONE = "Done"
+
+
+NAME_BOX_MARGIN = 12
+"""Canonical pixels added around a located sheet's name box before it is blanked for whole-page reading."""
+
+
+def _unlocated_sheet_warning(page_number: int) -> str:
+    return (
+        f"Page {page_number} looks like an answer sheet but its corner markers could not all be found — please "
+        "retake the photo with all four corners visible. Nothing from this script was sent to the AI model, so "
+        "every question is blank and flagged; grade it again once the photo is retaken."
+    )
+
+
+def _unlocated_sheet_reason(page_numbers: list[int]) -> str:
+    pages = ("page " if len(page_numbers) == 1 else "pages ") + join_ids([str(n) for n in page_numbers])
+    return f"Not read: the answer sheet on {pages} could not be located — retake the photo and grade again."
+
+
+def _unread_code_warning(page_number: int) -> str:
+    return f"The exam code on page {page_number} could not be read; check this script belongs to this exam."
+
+
+UNREAD_CODE_REASON = "The exam code on this answer sheet could not be read — check the script belongs to this exam."
+KEY_EDITED_WARNING = (
+    "The answer key was edited after these sheets were printed. If you did not change it, check these sheets "
+    "belong to this exam."
+)
 
 
 class EngineError(RuntimeError):
@@ -87,6 +117,33 @@ def _pages_phrase(numbers: list[int]) -> str:
     return f"Page {words} was" if len(numbers) == 1 else f"Pages {words} were"
 
 
+def _source_digest(pages: Sequence[str | Path | bytes]) -> str:
+    """sha256 of the original page bytes in upload order: identifies the script for offline replay (R6)."""
+    digest = hashlib.sha256()
+    for src in pages:
+        digest.update(bytes(src) if isinstance(src, bytes | bytearray) else Path(src).read_bytes())
+    return digest.hexdigest()
+
+
+def _blank_name_box(img: np.ndarray, page: DetectedPage) -> np.ndarray:
+    """Blank a located sheet's name box (projected back onto the photo, with a margin) before whole-page upload."""
+    n, m = page.layout.name_box, NAME_BOX_MARGIN
+    x0, y0, x1, y1 = n.x - m, n.y - m, n.x + n.w + m, n.y + n.h + m
+    corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64).reshape(-1, 1, 2)
+    try:
+        pts = cv2.perspectiveTransform(corners, np.linalg.inv(page.homography)).reshape(-1, 2)
+    except (np.linalg.LinAlgError, cv2.error):
+        pts = None
+    if pts is None or not np.isfinite(pts).all():
+        raise EngineError("A located answer sheet's name box could not be blanked; nothing was sent.")
+    return blank_quad(img, pts, margin=4)
+
+
+def _with_reason(grade: QuestionGrade, reason: str) -> QuestionGrade:
+    reasons = grade.review_reasons if reason in grade.review_reasons else [*grade.review_reasons, reason]
+    return grade.model_copy(update={"needs_review": True, "review_reasons": reasons})
+
+
 def _photo_bbox(page: DetectedPage, question_id: str, shape: tuple[int, ...], page_index: int) -> BBox | None:
     """The question's box on the original photo (normalised), so overlays line up with the stored scan."""
     r = page.layout.question_boxes[question_id]
@@ -112,7 +169,7 @@ class GradingEngine:
     def __init__(self, provider: Provider, settings: EngineSettings | None = None) -> None:
         self.provider = provider
         self.settings = settings or EngineSettings()
-        self._transcriber = Transcriber(provider)
+        self._transcriber = Transcriber(provider, header_fraction=DEFAULT_HEADER_FRACTION)
 
     # ------------------------------------------------------------------ public API
 
@@ -138,15 +195,25 @@ class GradingEngine:
         report(READING, 0.1)
         images = self._load(pages)
         warnings: list[str] = []
-        page_mode, detected = self._choose_mode(key, images, mode, warnings)
-        report(READING, 0.2)
         stored = [str(p) for p in pages if not isinstance(p, bytes | bytearray)]
+        page_mode, detected, unlocated = self._choose_mode(key, images, mode, warnings)
+        if unlocated:
+            # A page that looks like an answer sheet but could not be located: its name box cannot be blanked
+            # reliably, so nothing from this script is sent anywhere (review T2-C1).
+            return self._refuse_unlocated(key, unlocated, stored, warnings, student_ref, report)
+        report(READING, 0.2)
+        source_digest = _source_digest(pages)
+        used = [d for d in detected if d is not None]
         try:
             if page_mode == "template":
-                transcriptions, usage, notes = self._transcribe_template(key, images, detected)
+                transcriptions, usage, notes = self._transcribe_template(key, images, used, source_digest)
             else:
-                prepared = [enhance(img) if self.settings.enhance else img for img in images]
-                transcriptions, usage, notes = self._transcriber.whole_page(key, prepared)
+                prepared = [
+                    img if d is None else _blank_name_box(img, d) for img, d in zip(images, detected, strict=True)
+                ]
+                if self.settings.enhance:
+                    prepared = [enhance(img) for img in prepared]
+                transcriptions, usage, notes = self._transcriber.whole_page(key, prepared, source_digest=source_digest)
         except ProviderError as e:
             log.warning("transcription failed: %s", e)
             warnings.append(
@@ -155,12 +222,14 @@ class GradingEngine:
                 "later."
             )
             grades = [model_error_grade(q, _unread_transcription(q.id), str(e)) for q in key.questions]
+            grades = self._check_sheet_identity(key, page_mode, detected, grades, warnings)
             report(DONE, 1.0)
             return self._result(key, page_mode, stored, grades, Usage(), warnings, student_ref)
         warnings += notes
         report(MARKING, 0.5)
         grades, grade_usage, grade_warnings = self._grade_all(key, transcriptions, report, start=0.5, end=0.95)
         warnings += grade_warnings
+        grades = self._check_sheet_identity(key, page_mode, detected, grades, warnings)
         result = self._result(key, page_mode, stored, grades, usage + grade_usage, warnings, student_ref)
         report(DONE, 1.0)
         return result
@@ -239,30 +308,86 @@ class GradingEngine:
             log.warning("answer-sheet detection failed", exc_info=True)
             return None
 
+    @staticmethod
+    def _looks_like_template(img: np.ndarray) -> bool:
+        try:
+            return looks_like_template(img)
+        except Exception:  # fail closed: an unexpected error must not let a sheet's name box be uploaded
+            log.warning("answer-sheet check failed; treating the page as an answer sheet", exc_info=True)
+            return True
+
     def _choose_mode(
         self, key: AnswerKey, images: list[np.ndarray], mode: Mode, warnings: list[str]
-    ) -> tuple[PageMode, list[DetectedPage]]:
-        if mode == "whole_page":
-            return "whole_page", []
+    ) -> tuple[PageMode, list[DetectedPage | None], list[int]]:
+        """``(page mode, detected sheet per image or None, 1-based pages that look like unlocatable sheets)``.
+
+        Sheets are looked for in every mode: whole-page reading blanks a located sheet's name box, and refuses
+        (third item non-empty) any page that looks like an answer sheet but cannot be located.
+        """
         detected = [self._detect(img, key) for img in images]
         missing = [n for n, d in enumerate(detected, start=1) if d is None]
-        found = [d for d in detected if d is not None]
-        if not missing:
-            return "template", found
-        if mode == "template":
+        if mode == "template" and missing:
             raise EngineError(
                 f"{_pages_phrase(missing)} not recognised as an answer sheet for “{key.title}”. Check that the photo "
                 "shows all four corner squares and the QR code, or grade it as ordinary pages."
             )
-        if found:
+        unlocated = [n for n in missing if self._looks_like_template(images[n - 1])]
+        if unlocated:
+            return "template", detected, unlocated
+        if mode == "auto" and not missing:
+            return "template", detected, []
+        if mode == "auto" and len(missing) < len(detected):
             warnings.append(
                 f"{_pages_phrase(missing)} not recognised as an answer sheet, so the whole page was read instead "
                 "(every page of this script was read as an ordinary page)."
             )
-        return "whole_page", []
+        return "whole_page", detected, []
+
+    def _refuse_unlocated(
+        self,
+        key: AnswerKey,
+        unlocated: list[int],
+        stored: list[str],
+        warnings: list[str],
+        student_ref: str,
+        report: _Progress,
+    ) -> ScriptResult:
+        """All questions blank and flagged, a re-photo warning per page, and no model call."""
+        warnings += [_unlocated_sheet_warning(n) for n in unlocated]
+        reason = _unlocated_sheet_reason(unlocated)
+        note = "Not read: an answer-sheet page could not be located, so nothing was sent to the AI model."
+        transcriptions = {
+            q.id: Transcription(question_id=q.id, text="", confidence=0.0, notes=note) for q in key.questions
+        }
+        grades, usage, grade_warnings = self._grade_all(key, transcriptions, report, start=0.2, end=0.95)
+        grades = [_with_reason(g, reason) for g in grades]
+        report(DONE, 1.0)
+        return self._result(key, "template", stored, grades, usage, warnings + grade_warnings, student_ref)
+
+    def _check_sheet_identity(
+        self,
+        key: AnswerKey,
+        page_mode: PageMode,
+        detected: list[DetectedPage | None],
+        grades: list[QuestionGrade],
+        warnings: list[str],
+    ) -> list[QuestionGrade]:
+        """Warn and flag when a sheet's exam code was not read; note when the key changed since printing."""
+        unread_pages = [n for n, d in enumerate(detected, start=1) if d is not None and not d.qr_read]
+        flagged: set[str] = set()
+        for n in unread_pages:
+            warnings.append(_unread_code_warning(n))
+            page = detected[n - 1]
+            assert page is not None
+            # In whole-page mode answers cannot be tied to a page, so the whole script is in doubt.
+            flagged |= set(page.layout.question_boxes) if page_mode == "template" else set(key.question_ids)
+        printed = {d.content_fingerprint for d in detected if d is not None and d.content_fingerprint is not None}
+        if printed - {key.fingerprint()}:
+            warnings.append(KEY_EDITED_WARNING)
+        return [_with_reason(g, UNREAD_CODE_REASON) if g.question_id in flagged else g for g in grades]
 
     def _transcribe_template(
-        self, key: AnswerKey, images: list[np.ndarray], detected: list[DetectedPage]
+        self, key: AnswerKey, images: list[np.ndarray], detected: list[DetectedPage], source_digest: str
     ) -> TranscriptionResult:
         crops: dict[str, np.ndarray] = {}
         bboxes: dict[str, BBox] = {}
@@ -280,7 +405,7 @@ class GradingEngine:
                 crops[qid] = enhance(crop) if self.settings.enhance else crop
                 box = _photo_bbox(page, qid, images[upload_index].shape, upload_index)
                 bboxes[qid] = box or page.layout.bbox(qid).model_copy(update={"page": upload_index})
-        transcriptions, usage, notes = self._transcriber.crops(key, crops, bboxes)
+        transcriptions, usage, notes = self._transcriber.crops(key, crops, bboxes, source_digest=source_digest)
         return transcriptions, usage, warnings + notes
 
     def _grade_one(self, question: Question, transcription: Transcription) -> tuple[QuestionGrade, Usage]:

@@ -78,6 +78,43 @@ def test_load_image_missing_file(tmp_path: Path) -> None:
         load_image(tmp_path / "nope.jpg")
 
 
+@pytest.mark.parametrize("fmt", ["PNG", "TIFF"])
+def test_load_image_scales_16bit_grey_instead_of_clipping(fmt: str) -> None:
+    """A scanner set to 16-bit grey must not come out as an all-white page (review T2-M1)."""
+    arr = np.zeros((300, 300), np.uint16)
+    arr[:, :100] = 0  # black
+    arr[:, 100:200] = 32896  # mid grey (128 * 257)
+    arr[:, 200:] = 65535  # white
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, fmt)
+    img = load_image(buf.getvalue())
+    assert img.shape == (300, 300, 3) and img.dtype == np.uint8
+    assert img[:, :100].max() <= 2
+    assert abs(int(img[:, 100:200].mean()) - 128) <= 2
+    assert img[:, 200:].min() >= 253
+
+
+def test_load_image_32bit_int_grey_low_values_kept() -> None:
+    """Mode 'I' images holding ordinary 0..255 data are passed through unchanged."""
+    arr = np.full((250, 250), 100, np.int32)
+    arr[:, :50] = 10
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="I").save(buf, "TIFF")
+    img = load_image(buf.getvalue())
+    assert img[:, 60:].max() == 100 and img[:, :50].max() == 10
+
+
+@pytest.mark.parametrize("brand", [b"heic", b"heix", b"mif1", b"hevc"])
+def test_load_image_heic_gives_actionable_message(brand: bytes, tmp_path: Path) -> None:
+    data = b"\x00\x00\x00\x18ftyp" + brand + b"\x00\x00\x00\x00mif1heic" + b"\x00" * 200
+    with pytest.raises(ImageError, match=r"HEIC.*Most Compatible"):
+        load_image(data)
+    p = tmp_path / "IMG_0001.HEIC"
+    p.write_bytes(data)
+    with pytest.raises(ImageError, match="HEIC"):
+        load_image(p)
+
+
 def test_image_error_is_value_error() -> None:
     assert issubclass(ImageError, ValueError)
 

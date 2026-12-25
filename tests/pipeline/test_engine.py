@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import re
 import threading
@@ -19,7 +20,7 @@ from fakes import CALL_USAGE, FakeProvider
 from imaging._synth import photo, to_bgr
 from scriptmark.imaging.sheets import generate_layouts, render_sheet
 from scriptmark.key import load_key
-from scriptmark.llm.base import LLMRequest, RetryableProviderError, TextPart
+from scriptmark.llm.base import ImagePart, LLMRequest, RetryableProviderError, TextPart
 from scriptmark.models import AnswerKey, Override, RubricQuestion
 from scriptmark.pipeline import EngineError, EngineSettings, GradingEngine
 from scriptmark.rules import grade_rule, supports_rules
@@ -430,3 +431,186 @@ def test_grade_text_unknown_ids_warn(key: AnswerKey) -> None:
     result = GradingEngine(FakeProvider([])).grade_text(key, {"Q1": "N", "Q77": "?"})
     assert any("Q77" in w for w in result.warnings)
     assert result.final_total == 2
+
+
+# --------------------------------------------------------------------------
+# Privacy and sheet identity (review T2-C1, T2-I1, T2-I2, R6)
+# --------------------------------------------------------------------------
+
+W, H = 1240, 1754
+RED = (0, 0, 230)  # BGR
+
+
+def _sheet(key: AnswerKey, page: int = 0, *, name_in_red: bool = True) -> np.ndarray:
+    layout = generate_layouts(key)[page]
+    img = to_bgr(render_sheet(key, layout))
+    if name_in_red:  # a "name" written in red ink inside the name box, so leaks are easy to spot
+        n = layout.name_box
+        cv2.putText(img, "ASHA KUMARI 23", (n.x + 40, n.y + 75), cv2.FONT_HERSHEY_SIMPLEX, 1.6, RED, 5)
+    return img
+
+
+def _cover_markers(img: np.ndarray, ids: tuple[int, ...]) -> np.ndarray:
+    out = img.copy()
+    origins = [(40, 40), (W - 110, 40), (W - 110, H - 110), (40, H - 110)]
+    for i in ids:
+        x, y = origins[i]
+        out[y - 15 : y + 85, x - 15 : x + 85] = 255
+    return out
+
+
+def _png(img: np.ndarray) -> bytes:
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    return buf.tobytes()
+
+
+def _uploaded_images(fp: FakeProvider) -> list[np.ndarray]:
+    out = []
+    for req in fp.requests:
+        for part in req.parts:
+            if isinstance(part, ImagePart):
+                decoded = cv2.imdecode(np.frombuffer(part.data, np.uint8), cv2.IMREAD_COLOR)
+                assert decoded is not None
+                out.append(decoded)
+    return out
+
+
+def _red_pixels(img: np.ndarray) -> int:
+    b, g, r = (img[..., i].astype(int) for i in range(3))
+    return int(((r > 150) & (r - g > 80) & (r - b > 80)).sum())
+
+
+def _hide_qr(img: np.ndarray) -> np.ndarray:
+    out = img.copy()
+    pts = cv2.QRCodeDetector().detect(out)[1]
+    assert pts is not None
+    x0, y0 = pts.reshape(-1, 2).min(axis=0).astype(int) - 12
+    x1, y1 = pts.reshape(-1, 2).max(axis=0).astype(int) + 12
+    out[y0:y1, x0:x1] = 255
+    return out
+
+
+@pytest.fixture(scope="module")
+def small_key() -> AnswerKey:
+    """A single-page key (so an unreadable QR is assumed to be page 1)."""
+    return AnswerKey.model_validate(
+        {
+            "title": "Tables quiz",
+            "questions": [{"id": f"Q{i}", "marks": 1, "answer": str(2 * i), "answer_lines": 2} for i in range(1, 5)],
+        }
+    )
+
+
+SMALL_TEXTS = {f"Q{i}": str(2 * i) for i in range(1, 5)}
+
+
+@pytest.mark.parametrize("mode", ["auto", "whole_page"])
+def test_sheet_with_hidden_markers_is_never_sent_whole(key: AnswerKey, mode: str) -> None:
+    """Two corner markers under a thumb: the page must not go to the model at all (it would carry the name)."""
+    page1 = _cover_markers(_sheet(key, 0), (1, 2))
+    page2 = _sheet(key, 1, name_in_red=False)
+    fp = FakeProvider(responder(key))
+    result = GradingEngine(fp).grade_script(key, [_png(page1), _png(page2)], mode=mode)  # type: ignore[arg-type]
+    assert fp.requests == []
+    assert [g.question_id for g in result.grades] == key.question_ids
+    assert all(g.transcription.is_blank and g.awarded == 0 and g.needs_review for g in result.grades)
+    assert any(
+        "Page 1 looks like an answer sheet but its corner markers could not all be found" in w
+        and "retake the photo" in w
+        for w in result.warnings
+    )
+    assert result.usage.calls == 0
+
+
+def test_sheet_of_another_layout_is_not_sent_whole(key: AnswerKey) -> None:
+    other = AnswerKey.model_validate(
+        {"title": "Other", "questions": [{"id": "A1", "marks": 1, "answer": "x", "answer_lines": 9}]}
+    )
+    fp = FakeProvider(responder(key))
+    result = GradingEngine(fp).grade_script(key, [_png(_sheet(other))])
+    assert fp.requests == []
+    assert any("Page 1 looks like an answer sheet" in w for w in result.warnings)
+
+
+def test_hidden_markers_in_template_mode_still_raise(key: AnswerKey) -> None:
+    fp = FakeProvider(responder(key))
+    with pytest.raises(EngineError, match="Page 1"):
+        GradingEngine(fp).grade_script(key, [_png(_cover_markers(_sheet(key, 0), (1, 2)))], mode="template")
+    assert fp.requests == []
+
+
+def test_whole_page_on_detected_sheet_blanks_the_name_box(key: AnswerKey, blank_png: Path) -> None:
+    """Forced whole-page grading (or the mixed-pages fallback) of a located sheet never uploads its name box."""
+    sheet = _sheet(key, 0)
+    assert _red_pixels(sheet) > 1000
+    shot = photo(sheet, jitter=0.05, seed=7)  # the sheet sits lower in the frame than the header band
+    for pages, mode in (([_png(shot)], "whole_page"), ([_png(shot), blank_png], "auto")):
+        fp = FakeProvider(responder(key))
+        result = GradingEngine(fp).grade_script(key, pages, mode=mode)  # type: ignore[arg-type]
+        assert result.mode == "whole_page"
+        uploads = _uploaded_images(fp)
+        assert len(uploads) == len(pages)
+        assert all(_red_pixels(img) == 0 for img in uploads), "name box pixels were uploaded"
+
+
+def test_template_mode_uploads_no_name_box_pixels(key: AnswerKey) -> None:
+    fp = FakeProvider(responder(key))
+    GradingEngine(fp).grade_script(key, [_png(_sheet(key, 0)), _png(_sheet(key, 1))])
+    assert all(_red_pixels(img) == 0 for img in _uploaded_images(fp))
+
+
+def test_unread_exam_code_flags_every_question_on_that_page(small_key: AnswerKey) -> None:
+    sheet = _hide_qr(_sheet(small_key, 0, name_in_red=False))
+    fp = FakeProvider(responder(small_key, SMALL_TEXTS))
+    result = GradingEngine(fp).grade_script(small_key, [_png(sheet)])
+    assert result.mode == "template"
+    assert result.final_total == small_key.total_marks  # marks are still suggested...
+    assert all(g.needs_review for g in result.grades)  # ...but the teacher must confirm the script's exam
+    assert all(any("exam code" in r for r in g.review_reasons) for g in result.grades)
+    assert "The exam code on page 1 could not be read; check this script belongs to this exam." in result.warnings
+
+
+def test_readable_exam_code_adds_no_warning(small_key: AnswerKey) -> None:
+    fp = FakeProvider(responder(small_key, SMALL_TEXTS))
+    result = GradingEngine(fp).grade_script(small_key, [_png(_sheet(small_key, 0, name_in_red=False))])
+    assert result.mode == "template" and result.warnings == []
+    assert not any(g.needs_review for g in result.grades)
+
+
+def test_key_edited_after_printing_still_grades_with_notice(key: AnswerKey, sheet_pngs: list[Path]) -> None:
+    data = key.model_dump()
+    data["questions"][0]["accept"] = [*data["questions"][0].get("accept", []), "newtons"]
+    edited = AnswerKey.model_validate(data)
+    assert edited.fingerprint() != key.fingerprint()
+    fp = FakeProvider(responder(edited))
+    result = GradingEngine(fp).grade_script(edited, sheet_pngs)
+    assert result.mode == "template"
+    assert result.final_total == edited.total_marks
+    notices = [w for w in result.warnings if "edited after these sheets were printed" in w]
+    assert len(notices) == 1 and notices[0].startswith("The answer key was edited after these sheets were printed.")
+    assert not any(g.needs_review for g in result.grades)  # informational only
+
+
+def test_source_digest_is_passed_to_transcriber(
+    key: AnswerKey, blank_png: Path, sheet_pngs: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _png(np.full((900, 700, 3), 240, np.uint8))
+    seen: dict[str, Any] = {}
+    engine = GradingEngine(FakeProvider(responder(key)))
+    real_whole, real_crops = engine._transcriber.whole_page, engine._transcriber.crops
+
+    def whole(*args: Any, **kwargs: Any) -> Any:
+        seen["whole_page"] = kwargs.get("source_digest")
+        return real_whole(*args, **kwargs)
+
+    def crops(*args: Any, **kwargs: Any) -> Any:
+        seen["crops"] = kwargs.get("source_digest")
+        return real_crops(*args, **kwargs)
+
+    monkeypatch.setattr(engine._transcriber, "whole_page", whole)
+    monkeypatch.setattr(engine._transcriber, "crops", crops)
+    engine.grade_script(key, [blank_png, raw])
+    assert seen["whole_page"] == hashlib.sha256(blank_png.read_bytes() + raw).hexdigest()
+    engine.grade_script(key, sheet_pngs)
+    assert seen["crops"] == hashlib.sha256(b"".join(p.read_bytes() for p in sheet_pngs)).hexdigest()

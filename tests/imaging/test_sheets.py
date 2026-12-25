@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 import pytest
 
+from scriptmark.imaging import sheets
+from scriptmark.imaging.preprocess import ImageError
 from scriptmark.imaging.sheets import (
     DetectedPage,
     Rect,
@@ -17,6 +19,8 @@ from scriptmark.imaging.sheets import (
     crop_questions,
     detect_sheet,
     generate_layouts,
+    looks_like_template,
+    qr_payload,
     render_sheet,
     render_sheets_pdf,
 )
@@ -79,8 +83,29 @@ def test_generate_layouts_is_deterministic(big_key: AnswerKey) -> None:
     assert [x.model_dump() for x in a] == [x.model_dump() for x in b]
 
 
+def _edited(key: AnswerKey, **changes: object) -> AnswerKey:
+    """``key`` with Q1 changed (e.g. a new accepted answer added after printing)."""
+    data = key.model_dump()
+    data["questions"][0].update(changes)
+    return AnswerKey.model_validate(data)
+
+
+def test_layout_fingerprint_ignores_marking_details(key: AnswerKey) -> None:
+    fp = key.layout_fingerprint()
+    assert re.fullmatch(r"[0-9a-f]{8}", fp)
+    edited = _edited(key, accept=["two", "2.0"], prompt="Reworded prompt", marks=3)
+    renamed = AnswerKey.model_validate({**key.model_dump(), "title": "Renamed quiz"})
+    assert edited.fingerprint() != key.fingerprint() and renamed.fingerprint() != key.fingerprint()
+    assert edited.layout_fingerprint() == fp and renamed.layout_fingerprint() == fp
+    assert _edited(key, answer_lines=5).layout_fingerprint() != fp
+    assert _edited(key, id="Q1a").layout_fingerprint() != fp
+    reordered = AnswerKey.model_validate({**key.model_dump(), "questions": key.model_dump()["questions"][::-1]})
+    assert reordered.layout_fingerprint() != fp
+
+
 def test_single_page_layout_fields(key: AnswerKey, layout: SheetLayout) -> None:
-    assert layout.exam_fp == key.fingerprint()
+    assert layout.exam_fp == key.layout_fingerprint()
+    assert layout.content_fp == key.fingerprint()
     assert (layout.page_index, layout.page_count) == (0, 1)
     assert (layout.width, layout.height) == (W, H)
     assert list(layout.question_boxes) == key.question_ids
@@ -154,7 +179,33 @@ def test_render_sheet_size_and_markers(clean: np.ndarray) -> None:
 
 def test_render_sheet_qr_payload(key: AnswerKey, clean: np.ndarray) -> None:
     text, _, _ = cv2.QRCodeDetector().detectAndDecode(clean)
-    assert text == f"SM1|{key.fingerprint()}|0"
+    assert text == f"SM1|{key.layout_fingerprint()}|0|{key.fingerprint()}"
+    assert qr_payload(key.layout_fingerprint(), 0, key.fingerprint()) == text
+    assert qr_payload("abcd1234", 2) == "SM1|abcd1234|2"
+
+
+def test_sheet_font_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    candidates = [Path(p) for p in sheets.FONT_CANDIDATES if Path(p).is_file()]
+    if not candidates:
+        pytest.skip("no TrueType font installed")
+    monkeypatch.setenv("SCRIPTMARK_SHEET_FONT", str(candidates[0]))
+    font = sheets._font(20)
+    assert getattr(font, "path", None) == str(candidates[0])
+    # A missing configured font falls back (to a known TTF or Pillow's default) instead of failing the print.
+    monkeypatch.setenv("SCRIPTMARK_SHEET_FONT", str(tmp_path / "missing.ttf"))
+    fallback = sheets._font(20)
+    assert getattr(fallback, "path", None) != str(tmp_path / "missing.ttf")
+    key = make_key(2)
+    (lay,) = generate_layouts(key)
+    assert render_sheet(key, lay).size == (W, H)
+
+
+def test_sheet_font_prefers_known_unicode_font(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SCRIPTMARK_SHEET_FONT", raising=False)
+    installed = [p for p in sheets.FONT_CANDIDATES if Path(p).is_file()]
+    if not installed:
+        pytest.skip("no known TrueType font installed")
+    assert getattr(sheets._font(18), "path", None) == installed[0]
 
 
 def test_render_sheet_box_interior_is_mostly_white(clean: np.ndarray, layout: SheetLayout) -> None:
@@ -217,6 +268,7 @@ def test_alignment_metric_detects_misalignment(clean: np.ndarray, layout: SheetL
 def test_detect_clean_render(key: AnswerKey, layout: SheetLayout, clean: np.ndarray) -> None:
     page = _assert_good_detection(detect_sheet(clean, key), layout, clean)
     assert page.markers_found == 4
+    assert page.qr_read and page.content_fingerprint == key.fingerprint()
     h = page.homography / page.homography[2, 2]
     assert np.allclose(h[:2, :2], np.eye(2), atol=0.005) and np.abs(h[:2, 2]).max() < 0.25  # identity to sub-pixel
     assert np.abs(h[2, :2]).max() < 1e-5
@@ -301,11 +353,59 @@ def test_detect_with_two_markers_hidden_returns_none(key: AnswerKey, written: np
 def test_detect_different_key_returns_none(
     key: AnswerKey, written: np.ndarray, caplog: pytest.LogCaptureFixture
 ) -> None:
-    other = make_key(4, lines=3, title="A Different Quiz")
-    assert other.fingerprint() != key.fingerprint()
+    other = make_key(5, lines=2, title="A Different Quiz")
+    assert other.layout_fingerprint() != key.layout_fingerprint()
     with caplog.at_level(logging.WARNING, logger="scriptmark.imaging.sheets"):
         assert detect_sheet(photo(written, seed=25), other) is None
     assert any("different exam" in r.getMessage() for r in caplog.records)
+
+
+def test_detect_survives_key_edited_after_printing(
+    key: AnswerKey, layout: SheetLayout, clean: np.ndarray, written: np.ndarray
+) -> None:
+    """Adding an accepted answer after the test was sat must not orphan the printed sheets (review T2-I1)."""
+    edited = _edited(key, accept=["four", "4.0"])
+    page = detect_sheet(photo(written, seed=31), edited)
+    assert page is not None and page.qr_read
+    assert page.layout.question_boxes == layout.question_boxes
+    assert page.content_fingerprint == key.fingerprint() != edited.fingerprint()
+
+
+def test_same_layout_different_key_is_accepted_but_content_differs(key: AnswerKey, written: np.ndarray) -> None:
+    """Only the layout is matched: a different quiz with the same ids and line counts is accepted, and the
+    printed content fingerprint is what tells the caller the key is not the one the sheet was printed from."""
+    other = make_key(4, lines=3, title="Same Shape, Other Quiz")
+    page = detect_sheet(written, other)
+    assert page is not None and page.qr_read
+    assert page.content_fingerprint == key.fingerprint() != other.fingerprint()
+
+
+def test_detect_layout_change_returns_none(
+    key: AnswerKey, written: np.ndarray, caplog: pytest.LogCaptureFixture
+) -> None:
+    moved = _edited(key, answer_lines=6)
+    with caplog.at_level(logging.WARNING, logger="scriptmark.imaging.sheets"):
+        assert detect_sheet(photo(written, seed=32), moved) is None
+    assert any("different exam" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("legacy_fp", ["content", "layout"])
+def test_detect_accepts_legacy_three_field_qr(
+    legacy_fp: str, key: AnswerKey, layout: SheetLayout, clean: np.ndarray
+) -> None:
+    fp = key.fingerprint() if legacy_fp == "content" else key.layout_fingerprint()
+    old = layout.model_copy(update={"exam_fp": fp, "content_fp": None})
+    img = to_bgr(render_sheet(key, old))
+    assert cv2.QRCodeDetector().detectAndDecode(img)[0] == f"SM1|{fp}|0"
+    page = _assert_good_detection(detect_sheet(photo(img, jitter=0.03, seed=33), key), layout, clean)
+    assert page.qr_read
+    assert page.content_fingerprint == (key.fingerprint() if legacy_fp == "content" else None)
+
+
+def test_legacy_qr_of_other_exam_returns_none(key: AnswerKey, layout: SheetLayout) -> None:
+    other = make_key(4, lines=3, title="Another quiz")
+    old = layout.model_copy(update={"exam_fp": other.fingerprint(), "content_fp": None})
+    assert detect_sheet(to_bgr(render_sheet(key, old)), key) is None
 
 
 @pytest.mark.parametrize("kind", ["white", "grey", "noise", "page_without_markers"])
@@ -335,11 +435,102 @@ def test_unreadable_qr_single_page_key_falls_back_to_page_zero(
 ) -> None:
     page = detect_sheet(photo(_hide_qr(clean), seed=26), key)
     assert page is not None and page.layout == layout
+    assert page.qr_read is False and page.content_fingerprint is None  # the caller must warn (review T2-I2)
+
+
+def test_unrecognised_qr_single_page_key_is_not_read(key: AnswerKey, layout: SheetLayout) -> None:
+    junk = layout.model_copy(update={"exam_fp": "zz", "content_fp": None})
+    img = to_bgr(render_sheet(key, junk))
+    # Overwrite the payload's prefix so it is not an SM1 code at all.
+    page = detect_sheet(_replace_qr(img, "https://example.com/not-a-sheet"), key)
+    assert page is not None and not page.qr_read
+
+
+def _replace_qr(img: np.ndarray, payload: str) -> np.ndarray:
+    out = _hide_qr(img)
+    qr = sheets._qr_image(payload, sheets.QR_SIZE)
+    arr = to_bgr(qr)
+    out[sheets.QR_Y : sheets.QR_Y + arr.shape[0], sheets.QR_X : sheets.QR_X + arr.shape[1]] = arr
+    return out
 
 
 def test_unreadable_qr_multi_page_key_returns_none(big_key: AnswerKey) -> None:
     sheet = to_bgr(render_sheet(big_key, generate_layouts(big_key)[0]))
     assert detect_sheet(photo(_hide_qr(sheet), seed=27), big_key) is None
+
+
+@pytest.mark.parametrize("f", [3, 4])
+def test_warp_of_high_resolution_photo_is_antialiased(
+    f: int, key: AnswerKey, layout: SheetLayout, clean: np.ndarray
+) -> None:
+    """Thin strokes in a 12-48 MP photo must be area-averaged, not point-sampled into dashes (review T2-M3).
+
+    A 1-px slanted pencil line in a photo at f× canonical size: every canonical column it crosses should keep
+    about the same amount of ink. Point sampling (plain INTER_LINEAR) gives a coefficient of variation of ~1.0+.
+    """
+    big = cv2.resize(clean, None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST)
+    r = layout.question_boxes["Q2"]
+    rows = [r.y + 60 + 25 * k for k in range(4)]
+    for y in rows:
+        cv2.line(big, ((r.x + 30) * f, y * f), ((r.x + 1100) * f, (y + 9) * f), (60, 60, 60), 1, cv2.LINE_8)
+    img = cv2.copyMakeBorder(big, 200, 200, 200, 200, cv2.BORDER_CONSTANT, value=(120, 125, 130))
+    page = detect_sheet(img, key)
+    assert page is not None
+    grey = cv2.cvtColor(page.warped, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    ref = cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY).astype(np.float64)  # minus the printed ruled lines
+    for y in rows:
+        band = np.s_[y - 3 : y + 14, r.x + 40 : r.x + 1090]
+        ink = (ref[band] - grey[band]).sum(axis=0)
+        assert ink.mean() == pytest.approx(195 / f, rel=0.25)  # ink is conserved...
+        assert ink.std() / ink.mean() < 0.3, "aliased warp: the stroke is dashed"  # ...and evenly spread
+    # The homography still maps full-resolution photo pixels to canonical pixels.
+    pt = cv2.perspectiveTransform(np.array([[[200 + 600.0 * f, 200 + 900.0 * f]]]), page.homography).reshape(2)
+    assert np.allclose(pt, [600 - (f - 1) / (2 * f), 900 - (f - 1) / (2 * f)], atol=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Looks like a template (T2-C1: never send an unrecognised sheet as a whole page)
+# ---------------------------------------------------------------------------
+
+
+def _cover_markers(img: np.ndarray, ids: tuple[int, ...]) -> np.ndarray:
+    out = img.copy()
+    for i in ids:
+        m = _marker_rects()[i]
+        out[m.y - 15 : m.y + m.h + 15, m.x - 15 : m.x + m.w + 15] = 255
+    return out
+
+
+def test_looks_like_template_on_sheets(key: AnswerKey, clean: np.ndarray, written: np.ndarray) -> None:
+    assert looks_like_template(clean)
+    assert looks_like_template(photo(written, seed=40))
+    two_hidden = _cover_markers(written, (1, 2))
+    assert detect_sheet(photo(two_hidden, seed=41), key) is None
+    assert looks_like_template(photo(two_hidden, seed=41))
+    only_qr = _cover_markers(written, (0, 1, 2, 3))
+    assert looks_like_template(only_qr)
+    assert looks_like_template(cv2.cvtColor(photo(two_hidden, seed=42), cv2.COLOR_BGR2GRAY))
+    other = make_key(6, lines=2, title="Some other exam")
+    assert detect_sheet(written, other) is None and looks_like_template(written)
+
+
+def test_looks_like_template_false_on_plain_pages(written: np.ndarray) -> None:
+    rng = np.random.default_rng(1)
+    plain = scribble(
+        np.full((1754, 1240, 3), 250, np.uint8), [(60, y, 1100, 160) for y in range(80, 1600, 180)], seed=9
+    )
+    for img in (
+        np.full((2000, 1500, 3), 255, np.uint8),
+        rng.integers(0, 255, (2000, 1500, 3), dtype=np.uint8),
+        plain,
+        photo(plain, seed=43),
+    ):
+        assert not looks_like_template(img)
+
+
+def test_looks_like_template_rejects_bad_input() -> None:
+    with pytest.raises(ImageError):
+        looks_like_template(np.zeros((0, 0), np.uint8))
 
 
 # ---------------------------------------------------------------------------

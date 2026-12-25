@@ -29,6 +29,9 @@ GRADE_BANDS: tuple[tuple[float, str], ...] = (
 
 EPS = 1e-9
 
+LAYOUT_FINGERPRINT_VERSION = "v1"
+"""Bump when the template-sheet geometry changes so old printed sheets are no longer matched to new layouts."""
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -211,6 +214,17 @@ class AnswerKey(StrictModel):
         import hashlib
 
         return hashlib.sha256(self.model_dump_json().encode()).hexdigest()[:8]
+
+    def layout_fingerprint(self) -> str:
+        """Stable 8-char hash of what fixes the printed answer-sheet layout: the ordered question ids and their
+        ``answer_lines`` (plus a layout version). Unlike ``fingerprint()`` it does not change when accepted
+        answers, tolerances, marks, prompts, rubric text or the title are edited after printing."""
+        import hashlib
+        import json
+
+        layout = [[q.id, q.answer_lines] for q in self.questions]
+        payload = json.dumps([LAYOUT_FINGERPRINT_VERSION, layout], separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(payload.encode()).hexdigest()[:8]
 
 
 # --------------------------------------------------------------------------

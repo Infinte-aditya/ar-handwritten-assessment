@@ -1,15 +1,21 @@
 """Printable template answer sheets: layout, rendering, detection in photos, and cropping.
 
 A sheet is an A4 page at 150 dpi (1240×1754 "canonical" pixels) with four ArUco markers in the corners
-(``DICT_4X4_50``, ids 0–3 = TL, TR, BR, BL), a QR code ``SM1|{exam_fp}|{page_index}``, a name/roll box that is
-never sent to the model, and one box per question. A photo of a filled-in sheet is located via the markers,
-warped back to canonical pixels, and each question box is cropped exactly.
+(``DICT_4X4_50``, ids 0–3 = TL, TR, BR, BL), a QR code ``SM1|{layout_fp}|{page_index}|{content_fp}``, a name/roll
+box that is never sent to the model, and one box per question. A photo of a filled-in sheet is located via the
+markers, warped back to canonical pixels, and each question box is cropped exactly.
+
+``layout_fp`` (``AnswerKey.layout_fingerprint``) identifies the printed geometry, so editing accepted answers or
+rubric text after printing does not orphan the sheets; ``content_fp`` (``AnswerKey.fingerprint``) records the exact
+key the sheets were printed from, so the caller can say when it has changed since. Sheets printed before the
+4-field payload (``SM1|{fp}|{page_index}``) are still accepted.
 """
 
 from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,12 +52,33 @@ CONTENT_TOP = NAME_Y + NAME_H + 20
 CONTENT_BOTTOM = PAGE_H - MARKER_MARGIN - MARKER_SIZE - 20
 
 QR_PREFIX = "SM1"
+FONT_ENV = "SCRIPTMARK_SHEET_FONT"
+"""Environment variable naming a TrueType/OpenType font for printed sheets (e.g. one covering your script)."""
+_WINDOWS_FONTS = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+FONT_CANDIDATES: tuple[str, ...] = (
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",  # Arch
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",  # Debian / Ubuntu
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",  # Fedora
+    "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+    "/Library/Fonts/NotoSans-Regular.ttf",  # macOS, user-installed Noto
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",  # macOS
+    "/Library/Fonts/Arial Unicode.ttf",
+    str(_WINDOWS_FONTS / "Nirmala.ttf"),  # Windows: Latin plus the Indic scripts
+    str(_WINDOWS_FONTS / "segoeui.ttf"),
+    str(_WINDOWS_FONTS / "arial.ttf"),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+)
+"""Fonts tried in order when ``SCRIPTMARK_SHEET_FONT`` is unset; Pillow's Latin-only default is the last resort."""
 NAME_LABEL = "Name / Roll no. (not sent to AI)"
 
 DETECT_MAX_SIDE = 1600
 """Markers are searched on a copy downscaled to this long side; the warp uses the full-resolution image."""
 MAX_REPROJECTION_PX = 12.0
 """Mean marker-corner reprojection error (canonical px) above which a detection is rejected as inconsistent."""
+WARP_MAX_OVERSAMPLE = 1.25
+"""Photos where the sheet is larger than this many times canonical size are shrunk (area-averaged) to it before
+the warp, so thin pencil strokes are averaged rather than point-sampled into gaps and moiré."""
 
 INK = (30, 30, 30)
 BORDER = (70, 70, 70)
@@ -75,6 +102,9 @@ class SheetLayout(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     exam_fp: str
+    """Layout fingerprint (``AnswerKey.layout_fingerprint``) printed in the QR code and as "Exam …"."""
+    content_fp: str | None = None
+    """Fingerprint of the full key the sheet is printed from (``AnswerKey.fingerprint``); in the QR code."""
     page_index: int = Field(ge=0)
     page_count: int = Field(ge=1)
     width: int = PAGE_W
@@ -99,6 +129,11 @@ class DetectedPage:
     homography: np.ndarray = field(repr=False)
     """3×3 matrix mapping full-resolution photo pixels to canonical sheet pixels."""
     markers_found: int = 4
+    qr_read: bool = False
+    """True when the QR code was decoded and matched this key; False when the page was assumed to be page 1 of a
+    single-page key without reading it (the caller must then ask the teacher to check the script)."""
+    content_fingerprint: str | None = None
+    """``AnswerKey.fingerprint`` of the key the sheet was printed from, when the QR code says so."""
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -135,10 +170,17 @@ def generate_layouts(key: AnswerKey) -> list[SheetLayout]:
             y = CONTENT_TOP
         pages[-1][q.id] = Rect(x=BOX_X, y=y, w=BOX_W, h=h)
         y += h + BOX_GAP
-    fp = key.fingerprint()
+    layout_fp, content_fp = key.layout_fingerprint(), key.fingerprint()
     name_box = Rect(x=BOX_X, y=NAME_Y, w=BOX_W, h=NAME_H)
     return [
-        SheetLayout(exam_fp=fp, page_index=i, page_count=len(pages), name_box=name_box, question_boxes=boxes)
+        SheetLayout(
+            exam_fp=layout_fp,
+            content_fp=content_fp,
+            page_index=i,
+            page_count=len(pages),
+            name_box=name_box,
+            question_boxes=boxes,
+        )
         for i, boxes in enumerate(pages)
     ]
 
@@ -148,9 +190,34 @@ def generate_layouts(key: AnswerKey) -> list[SheetLayout]:
 # --------------------------------------------------------------------------------------------------------
 
 
+def _font_path() -> str | None:
+    """The configured sheet font if it exists, else the first known Unicode-capable font installed, else None."""
+    configured = os.environ.get(FONT_ENV, "").strip()
+    if configured:
+        if Path(configured).is_file():
+            return configured
+        _warn_missing_font(configured)
+    return next((p for p in FONT_CANDIDATES if Path(p).is_file()), None)
+
+
 @functools.lru_cache(maxsize=8)
-def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _warn_missing_font(path: str) -> None:
+    log.warning("%s=%r does not exist; using a built-in font for answer sheets", FONT_ENV, path)
+
+
+@functools.lru_cache(maxsize=32)
+def _load_font(path: str | None, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if path is not None:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            log.warning("could not load sheet font %r; using Pillow's default font", path)
     return ImageFont.load_default(size=size)
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Font for sheet text: ``SCRIPTMARK_SHEET_FONT``, else a known Unicode TTF (Noto Sans...), else Pillow's."""
+    return _load_font(_font_path(), size)
 
 
 def _fit(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_w: float) -> str:
@@ -168,9 +235,10 @@ def _fit(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | Im
     return text[:lo].rstrip() + "…"
 
 
-def qr_payload(exam_fp: str, page_index: int) -> str:
-    """Text encoded in a sheet's QR code."""
-    return f"{QR_PREFIX}|{exam_fp}|{page_index}"
+def qr_payload(exam_fp: str, page_index: int, content_fp: str | None = None) -> str:
+    """Text encoded in a sheet's QR code: ``SM1|{layout_fp}|{page_index}|{content_fp}`` (3 fields without one)."""
+    base = f"{QR_PREFIX}|{exam_fp}|{page_index}"
+    return base if content_fp is None else f"{base}|{content_fp}"
 
 
 def _qr_image(payload: str, size: int) -> Image.Image:
@@ -192,7 +260,7 @@ def render_sheet(key: AnswerKey, layout: SheetLayout) -> Image.Image:
         marker = cv2.aruco.generateImageMarker(aruco, marker_id, MARKER_SIZE)
         img.paste(Image.fromarray(marker).convert("RGB"), (x, y))
 
-    qr = _qr_image(qr_payload(layout.exam_fp, layout.page_index), QR_SIZE)
+    qr = _qr_image(qr_payload(layout.exam_fp, layout.page_index, layout.content_fp), QR_SIZE)
     off = (QR_SIZE - qr.width) // 2
     img.paste(qr, (QR_X + off, QR_Y + off))
 
@@ -373,18 +441,67 @@ def _read_qr(warped: np.ndarray) -> str:
     return ""
 
 
-def _parse_qr(text: str) -> tuple[str, int] | None:
+def _parse_qr(text: str) -> tuple[str, int, str | None] | None:
+    """``(fingerprint, page_index, content_fp)`` from an SM1 payload (content_fp is None in the 3-field form)."""
     parts = text.strip().split("|")
-    if len(parts) == 3 and parts[0] == QR_PREFIX and parts[2].isdigit():
-        return parts[1], int(parts[2])
+    if len(parts) in (3, 4) and parts[0] == QR_PREFIX and parts[1] and parts[2].isdigit():
+        return parts[1], int(parts[2]), parts[3] if len(parts) == 4 and parts[3] else None
     return None
+
+
+def _match_qr(parsed: tuple[str, int, str | None], key: AnswerKey) -> tuple[int, str | None] | None:
+    """``(page_index, content_fp)`` when the QR belongs to ``key``'s printed layout, else None.
+
+    The 4-field payload carries the layout fingerprint. A legacy 3-field payload carried the full key fingerprint
+    (accepted when it matches the current key exactly) or, if written by a newer printer, the layout fingerprint.
+    """
+    fp, page_index, content_fp = parsed
+    layout_fp = key.layout_fingerprint()
+    if content_fp is not None:
+        return (page_index, content_fp) if fp == layout_fp else None
+    if fp == key.fingerprint():
+        return page_index, fp
+    if fp == layout_fp:
+        return page_index, None
+    return None
+
+
+def _sheet_scale(h: np.ndarray, shape: tuple[int, ...]) -> float:
+    """How many photo pixels per canonical pixel the sheet has (linear, averaged over the page); 1.0 if unknown."""
+    canon = np.array([[[0, 0]], [[PAGE_W, 0]], [[PAGE_W, PAGE_H]], [[0, PAGE_H]]], np.float64)
+    try:
+        quad = cv2.perspectiveTransform(canon, np.linalg.inv(h)).reshape(-1, 2).astype(np.float32)
+    except (np.linalg.LinAlgError, cv2.error):
+        return 1.0
+    area = float(cv2.contourArea(quad))
+    if not np.isfinite(area) or area <= 0 or area > 4 * shape[0] * shape[1]:
+        return 1.0
+    return float(np.sqrt(area / (PAGE_W * PAGE_H)))
+
+
+def _warp(bgr: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Warp the photo to canonical pixels; very high-resolution sheets are area-shrunk first (anti-aliasing)."""
+    src, hw = bgr, h
+    shrink = WARP_MAX_OVERSAMPLE / _sheet_scale(h, bgr.shape)
+    if shrink < 0.95:
+        rows, cols = bgr.shape[:2]
+        size = (max(1, round(cols * shrink)), max(1, round(rows * shrink)))
+        src = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+        sx, sy = size[0] / cols, size[1] / rows
+        # full-res -> shrunk pixel coordinates, pixel-centre aware (centres at integer coordinates)
+        s = np.array([[sx, 0, 0.5 * sx - 0.5], [0, sy, 0.5 * sy - 0.5], [0, 0, 1]], np.float64)
+        hw = h @ np.linalg.inv(s)
+    return cv2.warpPerspective(
+        src, hw, (PAGE_W, PAGE_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
+    )
 
 
 def detect_sheet(img: np.ndarray, key: AnswerKey) -> DetectedPage | None:
     """Find a template sheet of ``key`` in a photo and warp it to canonical pixels.
 
     Returns ``None`` when fewer than 3 corner markers are found, the geometry is inconsistent, the QR code says
-    the sheet belongs to a different exam, or the page cannot be identified (unreadable QR on a multi-page key).
+    the sheet belongs to a different exam layout, or the page cannot be identified (unreadable QR on a multi-page
+    key). With an unreadable QR on a single-page key the page is assumed to be page 1 and ``qr_read`` is False.
     """
     bgr = _as_bgr(img)
     layouts = generate_layouts(key)
@@ -393,29 +510,65 @@ def detect_sheet(img: np.ndarray, key: AnswerKey) -> DetectedPage | None:
     if h is None:
         log.debug("no template sheet found (%d marker(s))", len(found))
         return None
-    warped = cv2.warpPerspective(
-        bgr, h, (PAGE_W, PAGE_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
-    )
+    warped = _warp(bgr, h)
 
     text = _read_qr(warped)
     parsed = _parse_qr(text) if text else None
-    expected_fp = key.fingerprint()
+    content_fp: str | None = None
+    qr_read = False
     if parsed is not None:
-        fp, page_index = parsed
-        if fp != expected_fp:
-            log.warning("sheet belongs to a different exam (QR fingerprint %s, expected %s)", fp, expected_fp)
+        matched = _match_qr(parsed, key)
+        if matched is None:
+            log.warning(
+                "sheet belongs to a different exam (QR fingerprint %s, expected layout %s)",
+                parsed[0],
+                key.layout_fingerprint(),
+            )
             return None
+        page_index, content_fp = matched
         if page_index >= len(layouts):
             log.warning("sheet QR names page %d but the key has %d page(s)", page_index + 1, len(layouts))
             return None
+        qr_read = True
     elif len(layouts) == 1:
         if text:
             log.warning("unrecognised QR payload %r; assuming page 1 of a single-page key", text)
+        else:
+            log.warning("sheet QR unreadable; assuming page 1 of a single-page key")
         page_index = 0
     else:
         log.warning("sheet QR unreadable; cannot tell which of %d pages this is", len(layouts))
         return None
-    return DetectedPage(layout=layouts[page_index], warped=warped, homography=h, markers_found=used)
+    return DetectedPage(
+        layout=layouts[page_index],
+        warped=warped,
+        homography=h,
+        markers_found=used,
+        qr_read=qr_read,
+        content_fingerprint=content_fp,
+    )
+
+
+def looks_like_template(img: np.ndarray) -> bool:
+    """True if the photo shows any of the sheet's corner markers or an ``SM1|`` QR code, i.e. it is (probably) a
+    printed answer sheet, whether or not it could be located precisely or belongs to this key.
+
+    Used to refuse sending such a page whole to a model, where its name box could not be blanked reliably.
+    """
+    bgr = _as_bgr(img)
+    if _locate_markers(bgr):
+        return True
+    small, _ = downscale(bgr, DETECT_MAX_SIDE)
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    qrd = cv2.QRCodeDetector()
+    for candidate in (grey, cv2.equalizeHist(grey)):
+        try:
+            text, _, _ = qrd.detectAndDecode(candidate)
+        except cv2.error:
+            continue
+        if text:
+            return str(text).startswith(QR_PREFIX + "|")
+    return False
 
 
 # --------------------------------------------------------------------------------------------------------
