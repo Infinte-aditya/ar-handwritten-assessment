@@ -120,3 +120,58 @@ def test_demo_key_total_24() -> None:
     assert key.title == "Grade 8 General Science — Unit Test"
     assert key.question("Q8").scheme == "rubric"
     assert key.question("Q4").answer_lines == 6
+
+
+def test_key_with_uncomparable_answer_rejected(tmp_path: Path) -> None:
+    f = tmp_path / "k.json"
+    f.write_text(json.dumps([{"id": "Q1", "scheme": "exact", "marks": 1, "answer": "???"}]), encoding="utf-8")
+    with pytest.raises(AnswerKeyError, match=r"Q1"):
+        load_key(f)
+    f.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "Q2",
+                    "scheme": "keywords",
+                    "marks": 1,
+                    "key_points": [{"point": "p", "keywords": ["!"], "marks": 1}],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AnswerKeyError, match=r"Q2"):
+        load_key(f)
+
+
+def test_non_latin_key_loads(tmp_path: Path) -> None:
+    f = tmp_path / "k.json"
+    f.write_text(
+        json.dumps([{"id": "Q1", "scheme": "exact", "marks": 1, "answer": "प्रकाश"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert load_key(f).questions[0].id == "Q1"
+
+
+def test_save_key_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    f = tmp_path / "k.json"
+    f.write_text("ORIGINAL", encoding="utf-8")
+    from scriptmark.models import AnswerKey
+
+    new = AnswerKey.model_validate(
+        {"title": "t", "questions": [{"id": "Q1", "scheme": "exact", "marks": 1, "answer": "x"}]}
+    )
+
+    def boom(*a: object, **k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        save_key(new, f)
+    assert f.read_text(encoding="utf-8") == "ORIGINAL"
+    assert [p.name for p in tmp_path.iterdir()] == ["k.json"]
+    monkeypatch.undo()
+    save_key(new, f)
+    assert load_key(f).title == "t"

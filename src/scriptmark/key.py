@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
-from scriptmark.models import AnswerKey
+from scriptmark.models import AnswerKey, ChoiceQuestion, ExactQuestion, KeywordsQuestion
+from scriptmark.rules import canonical
 
 _YAML = {".yaml", ".yml"}
 
@@ -65,22 +68,51 @@ def load_key(path: str | Path) -> AnswerKey:
     if not isinstance(data, dict):
         raise AnswerKeyError(f"{p.name}: key must be an object with 'questions' or a list of questions")
     try:
-        return AnswerKey.model_validate(data)
+        key = AnswerKey.model_validate(data)
     except ValidationError as exc:
         raw_q = data.get("questions")
         raw_questions = raw_q if isinstance(raw_q, list) else []
         lines = [_problem(e, raw_questions) for e in exc.errors()]
         raise AnswerKeyError("\n".join(f"{p.name}: {line}" for line in lines)) from None
+    _check_comparable(key, p.name)
+    return key
+
+
+def _check_comparable(key: AnswerKey, name: str) -> None:
+    """Reject exact/choice/keyword answers that normalise to nothing: they could never match."""
+    problems: list[str] = []
+    for q in key.questions:
+        if isinstance(q, (ExactQuestion, ChoiceQuestion)):
+            for a in q.accepted_answers:
+                if not canonical(a):
+                    problems.append(f"{name}: {q.id}: answer {a!r} has no comparable letters or digits")
+        elif isinstance(q, KeywordsQuestion):
+            for kp in q.key_points:
+                for kw in kp.keywords:
+                    if not canonical(kw):
+                        problems.append(f"{name}: {q.id}: keyword {kw!r} has no comparable letters or digits")
+    if problems:
+        raise AnswerKeyError("\n".join(problems))
 
 
 def save_key(key: AnswerKey, path: str | Path) -> None:
-    """Write ``key`` as JSON or YAML according to the file extension."""
+    """Write ``key`` as JSON or YAML according to the file extension (atomically: temp file, then replace)."""
     p = Path(path)
     suffix = p.suffix.lower()
     data = key.model_dump(mode="json", exclude_none=True)
     if suffix in _YAML:
-        p.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     elif suffix == ".json":
-        p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     else:
         raise AnswerKeyError(f"{p.name}: unsupported key format {suffix!r} (use .json, .yaml or .yml)")
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise

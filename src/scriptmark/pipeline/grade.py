@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import math
-import re
 from typing import Any
 
 from scriptmark.llm.base import Provider, ProviderError, ResponseFormatError
 from scriptmark.models import CriterionResult, Question, QuestionGrade, RubricQuestion, Transcription, Usage
 from scriptmark.pipeline import prompts
 from scriptmark.pipeline.normalize import coerce_confidence, coerce_number, coerce_str
-from scriptmark.rules import grade_rule, parse_number, supports_rules
+from scriptmark.rules import grade_rule, supports_rules
 
 MODEL_ERROR_PREFIX = "model error: "
+UNCERTAIN_CONFIDENCE = 0.5  # rules were unsure: below review.apply_review_flags' grade threshold
 MODEL_ERROR_FEEDBACK = "This answer could not be marked automatically; your teacher will mark it."
 
 
@@ -79,36 +79,21 @@ def parse_rubric(data: dict[str, Any], question: RubricQuestion) -> tuple[list[C
     return results, coerce_confidence(data.get("confidence")), coerce_str(data.get("feedback")), unmarked
 
 
-_ANSWER_LINE = re.compile(r"^\s*(?:final\s+)?ans(?:wer)?\b", re.IGNORECASE)
-
-
-def final_answer(text: str) -> str:
-    """The student's final numeric answer from shown working, as a teacher would read it.
-
-    Uses an explicit "Ans:" line if there is one, else the last line containing a number, and takes what follows
-    the last "=" (``"2x = 6\nx = 3"`` → ``"3"``). Falls back to the whole text when no number is found.
-    """
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    marked = [ln for ln in lines if _ANSWER_LINE.match(ln)]
-    with_numbers = [ln for ln in lines if parse_number(ln) is not None]
-    line = (marked or with_numbers or [""])[-1]
-    candidate = line.rsplit("=", 1)[-1]
-    return candidate if parse_number(candidate) is not None else text
-
-
 def _rules_grade(question: Question, transcription: Transcription) -> QuestionGrade:
-    answer = final_answer(transcription.text) if question.scheme == "numeric" else transcription.text
-    rr = grade_rule(question, answer)
+    rr = grade_rule(question, transcription.text)
+    confidence = min(transcription.confidence, UNCERTAIN_CONFIDENCE) if rr.uncertain else transcription.confidence
     return QuestionGrade(
         question_id=question.id,
         scheme=question.scheme,
         transcription=transcription,
         awarded=min(rr.awarded, question.marks),
         max_marks=question.marks,
-        confidence=transcription.confidence,
-        feedback=rr.feedback,
+        confidence=confidence,
+        feedback=[*rr.feedback, *(f"Check: {r}" for r in rr.uncertain)],
         criteria=rr.criteria,
         source="rules",
+        needs_review=bool(rr.uncertain),
+        review_reasons=list(rr.uncertain),
     )
 
 

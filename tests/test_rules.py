@@ -8,7 +8,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from scriptmark.models import Question, RubricQuestion
-from scriptmark.rules import canonical, fmt_mark, grade_rule, mentions, parse_number, supports_rules
+from scriptmark.rules import canonical, fmt_mark, grade_rule, mentions, parse_final_number, parse_number, supports_rules
 
 _QA: TypeAdapter[Question] = TypeAdapter(Question)
 
@@ -120,3 +120,75 @@ def test_rubric_rejected() -> None:
 def test_supports_rules() -> None:
     assert supports_rules(q(marks=1, scheme="exact", answer="x"))
     assert supports_rules(q(marks=1, scheme="numeric", answer=1))
+
+
+# --- review fixes: T1-I1 (unicode), T1-I2 (numbers), T1-I3 (choice), T1-M2 (negation) ---
+
+
+def test_canonical_unicode() -> None:
+    assert canonical("café") == canonical("cafe") == "cafe"
+    assert canonical("प्रकाश संश्लेषण") == "प्रकाश संश्लेषण"
+    assert canonical("a\u2212b") == "a-b" and canonical("a\u2013b") == "a-b"
+    assert canonical("H₂O") == "h2o"
+
+
+def test_non_latin_answers_match() -> None:
+    k = q(marks=1, scheme="exact", answer="प्रकाश")
+    res = grade_rule(k, "प्रकाश")
+    assert res.awarded == 1.0 and not res.uncertain
+    assert grade_rule(q(marks=1, scheme="exact", answer="café"), "Cafe").awarded == 1.0
+    kw = _kw(1, [("p", ["प्रकाश"], 1)])
+    assert grade_rule(kw, "यह प्रकाश है").awarded == 1.0
+
+
+def test_uncomparable_answer_is_not_called_blank() -> None:
+    res = grade_rule(q(marks=1, scheme="exact", answer="x"), "???")
+    assert res.awarded == 0.0 and "No answer given." not in res.feedback
+    assert res.uncertain == ["answer could not be compared (unusual characters)"]
+
+
+def test_parse_number_variants() -> None:
+    assert parse_number(".5") == 0.5
+    assert parse_number("\u22123") == -3.0
+    assert parse_number("1,5") == 1.5
+    assert parse_number("1,500") == 1500.0
+    assert parse_number("1,234,567") == 1234567.0
+
+
+def test_parse_final_number() -> None:
+    assert parse_final_number("2x + 5 = 11\nx = 3") == 3.0
+    assert parse_final_number("2x + 5 = 11\n2x = 6\nx = 3") == 3.0
+    assert parse_final_number("Ans: x = 3\ncheck: 2(3) + 5 = 11") == 3.0
+    assert parse_final_number("therefore x = 4\nx = 9") == 4.0
+    assert parse_final_number("2x = 11 - 5 = 6, x = 6/2 = 3") == 3.0
+    assert parse_final_number("x = 150/50") == 3.0
+    assert parse_final_number("about three") is None
+
+
+def test_numeric_uses_final_answer_and_flags_multiple_numbers() -> None:
+    k = q(marks=3, scheme="numeric", answer=3)
+    ok = grade_rule(k, "2x + 5 = 11\nx = 3")
+    assert ok.awarded == 3.0 and not ok.uncertain
+    assert grade_rule(k, "x = 3 or 4").uncertain
+    assert grade_rule(k, "3\n4").uncertain
+    assert not grade_rule(k, "3").uncertain
+
+
+def test_choice_multiple_options_scores_zero_and_flags() -> None:
+    k = q(marks=1, scheme="choice", answer="B", accept=["Mitochondria"])
+    for answer in ("B or C", "b, c, d", "B and C", "a b"):
+        res = grade_rule(k, answer)
+        assert res.awarded == 0.0, answer
+        assert res.uncertain == ["more than one option given"], answer
+    assert grade_rule(k, "B").awarded == 1.0
+    assert grade_rule(k, "B) Mitochondria").awarded == 1.0
+    opts = q(marks=1, scheme="choice", answer="B", options=["A) Nucleus", "B) Mitochondria"])
+    assert grade_rule(opts, "Nucleus or Mitochondria").uncertain
+
+
+def test_keyword_negation_is_flagged() -> None:
+    k = _kw(2, [("oxygen", ["oxygen"], 2)])
+    res = grade_rule(k, "no oxygen is produced")
+    assert res.uncertain and "oxygen" in res.uncertain[0]
+    assert not grade_rule(k, "plants release oxygen").uncertain
+    assert grade_rule(k, "it does not release oxygen").uncertain

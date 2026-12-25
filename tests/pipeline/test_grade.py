@@ -160,3 +160,14 @@ def test_rubric_without_provider_is_flagged(q8: RubricQuestion) -> None:
     g, _ = grade_question(q8, tr("Q8", "answer"), None)
     assert g.needs_review and g.review_reasons[0].startswith("model error: ")
     assert g.awarded == 0
+
+
+def test_rules_uncertain_is_capped_and_flagged(key: AnswerKey) -> None:
+    from scriptmark.pipeline.review import apply_review_flags
+
+    g, _ = grade_question(key.question("Q3"), tr("Q3", "3 or 4", 0.95), None)
+    assert g.confidence <= 0.5
+    assert any(f.startswith("Check: ") for f in g.feedback)
+    assert apply_review_flags(g).needs_review
+    clean, _ = grade_question(key.question("Q3"), tr("Q3", "2x + 5 = 11\nx = 3", 0.95), None)
+    assert clean.awarded == 3 and clean.confidence == pytest.approx(0.95) and not clean.needs_review
