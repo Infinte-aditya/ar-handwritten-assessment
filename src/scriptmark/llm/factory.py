@@ -19,9 +19,13 @@ def _safe(name: str) -> str:
 def _build_real(settings: Settings) -> Provider:
     provider = settings.provider
     if settings.api_key is None:
-        var = KEY_ENV_VARS.get(provider, "SCRIPTMARK_API_KEY")
-        raise ProviderError(f"No API key for provider '{provider}': set {var} (or SCRIPTMARK_API_KEY)")
-    key = settings.api_key.get_secret_value()
+        if provider == "openai-compatible":
+            key = "not-needed"
+        else:
+            var = KEY_ENV_VARS.get(provider, "SCRIPTMARK_API_KEY")
+            raise ProviderError(f"No API key for provider '{provider}': set {var} (or SCRIPTMARK_API_KEY)")
+    else:
+        key = settings.api_key.get_secret_value()
     model = settings.resolved_model()
     base_url = settings.resolved_base_url()
     if provider == "anthropic":

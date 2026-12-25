@@ -120,8 +120,9 @@ _FINAL_ANSWER_SCHEMES = frozenset({"numeric", "choice", "exact"})
 
 def _rules_grade(question: Question, transcription: Transcription) -> QuestionGrade:
     text, final = transcription.text.strip(), transcription.final_answer.strip()
-    rr = grade_rule(question, final or text)
-    if final and text and canonical(final) != canonical(text) and question.scheme in _FINAL_ANSWER_SCHEMES:
+    use_final = bool(final) and bool(text) and question.scheme in _FINAL_ANSWER_SCHEMES
+    rr = grade_rule(question, final if use_final else text)
+    if use_final and canonical(final) != canonical(text):
         whole = grade_rule(question, text)
         if abs(whole.awarded - rr.awarded) > EPS:
             rr.uncertain.append(FINAL_ANSWER_DISAGREES)

@@ -29,10 +29,19 @@ def display_name(result: ScriptResult) -> str:
     return result.student_ref.strip() or f"Script {result.script_id}"
 
 
+_WIN_RESERVED = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+
+
 def safe_filename(name: str) -> str:
-    """Filesystem-safe stem: word characters, dots and dashes only."""
+    """Filesystem-safe stem: word characters, dots and dashes only (avoids Windows reserved names)."""
     cleaned = re.sub(r"[^\w.\-]+", "_", name.strip(), flags=re.UNICODE).strip("._")
-    return cleaned[:80] or "script"
+    if not cleaned:
+        return "script"
+    if cleaned.split(".", 1)[0].casefold() in _WIN_RESERVED:
+        cleaned = f"_{cleaned}"
+    return cleaned[:80]
 
 
 def _csv_text(value: str) -> str:

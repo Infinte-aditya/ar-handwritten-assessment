@@ -7,7 +7,9 @@ with ``page=None`` notifications are collected in ``messages`` and updates are n
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
+import shutil
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -37,6 +39,9 @@ class UiContext:
         self.busy_changed: Callable[[bool], Any] = lambda busy: None
         self.text_editing = False  # a text field has focus: single-key shortcuts are off
         self._busy = 0
+        self._file_picker: ft.FilePicker | None = None
+        self._upload_dirs: list[Path] = []
+        atexit.register(self.cleanup_uploads)
 
     # ------------------------------------------------------------------ page helpers
 
@@ -128,12 +133,22 @@ class UiContext:
 
     # ------------------------------------------------------------------ files
 
+    def _picker(self) -> ft.FilePicker:
+        if self._file_picker is None:
+            self._file_picker = ft.FilePicker()
+        return self._file_picker
+
+    def cleanup_uploads(self) -> None:
+        """Delete temporary upload folders created in browser mode once files have been copied."""
+        while self._upload_dirs:
+            d = self._upload_dirs.pop()
+            shutil.rmtree(d, ignore_errors=True)
+
     async def pick_files(
         self, *, title: str, extensions: list[str], multiple: bool, initial_directory: str | None = None
     ) -> list[Path]:
         """Native file dialog → local paths (in a browser the bytes are copied to a temp folder)."""
-        picker = ft.FilePicker()
-        files = await picker.pick_files(
+        files = await self._picker().pick_files(
             dialog_title=title,
             file_type=ft.FilePickerFileType.CUSTOM,
             allowed_extensions=extensions,
@@ -147,7 +162,9 @@ class UiContext:
             if f.path:
                 out.append(Path(f.path))
             elif f.bytes:
-                tmp = tmp or Path(tempfile.mkdtemp(prefix="scriptmark-upload-"))
+                if tmp is None:
+                    tmp = Path(tempfile.mkdtemp(prefix="scriptmark-upload-"))
+                    self._upload_dirs.append(tmp)
                 target = tmp / Path(f.name).name
                 target.write_bytes(f.bytes)
                 out.append(target)
@@ -156,8 +173,7 @@ class UiContext:
     async def save_file(
         self, *, title: str, file_name: str, extensions: list[str], data: bytes | None = None
     ) -> Path | None:
-        picker = ft.FilePicker()
-        path = await picker.save_file(
+        path = await self._picker().save_file(
             dialog_title=title,
             file_name=file_name,
             file_type=ft.FilePickerFileType.CUSTOM,
@@ -169,5 +185,5 @@ class UiContext:
     async def pick_directory(self, title: str) -> Path | None:
         if self.is_web:
             return None
-        path = await ft.FilePicker().get_directory_path(dialog_title=title)
+        path = await self._picker().get_directory_path(dialog_title=title)
         return Path(path) if path else None

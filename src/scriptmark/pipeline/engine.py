@@ -201,13 +201,17 @@ def _unread_transcription(question_id: str, bbox: BBox | None = None) -> Transcr
 class GradingEngine:
     """Transcribe → grade → flag. Thread-safe for concurrent scripts."""
 
-    def __init__(self, provider: Provider, settings: EngineSettings | None = None) -> None:
+    def __init__(self, provider: Provider | None, settings: EngineSettings | None = None) -> None:
         self.provider = provider
         self.settings = settings or EngineSettings()
-        self._transcriber = Transcriber(
-            provider,
-            header_fraction=self.settings.header_fraction,
-            max_images_per_request=self.settings.max_images_per_request,
+        self._transcriber = (
+            Transcriber(
+                provider,
+                header_fraction=self.settings.header_fraction,
+                max_images_per_request=self.settings.max_images_per_request,
+            )
+            if provider is not None
+            else None
         )
         # One limiter for every script this engine grades at once, so concurrent scripts share the model's rate limit.
         self._model_slots = threading.BoundedSemaphore(self.settings.max_concurrency)
@@ -236,6 +240,8 @@ class GradingEngine:
             raise EngineError("No pages were given for this script.")
         if len({isinstance(p, bytes | bytearray) for p in pages}) > 1:
             raise EngineError("Give either all file paths or all image bytes for a script, not a mix of both.")
+        if self._transcriber is None:
+            raise ProviderError("no AI provider is configured for reading handwriting")
         report = _Progress(progress)
         report(READING, 0.1)
         images = self._load(pages)
@@ -261,6 +267,7 @@ class GradingEngine:
                 ]
                 if self.settings.enhance:
                     prepared = [enhance(img) for img in prepared]
+                assert self._transcriber is not None
                 transcriptions, usage, notes = self._transcriber.whole_page(key, prepared, source_digest=source_digest)
         except EngineError:
             raise
@@ -476,6 +483,7 @@ class GradingEngine:
                 crops[qid] = enhance(crop) if self.settings.enhance else crop
                 box = _photo_bbox(page, qid, images[upload_index].shape, upload_index)
                 bboxes[qid] = box or page.layout.bbox(qid).model_copy(update={"page": upload_index})
+        assert self._transcriber is not None
         transcriptions, usage, notes = self._transcriber.crops(key, crops, bboxes, source_digest=source_digest)
         return transcriptions, usage, warnings + notes
 
@@ -544,7 +552,7 @@ class GradingEngine:
             pages=pages,
             grades=grades,
             usage=usage,
-            model=self.provider.model,
+            model=self.provider.model if self.provider is not None else "rules",
             warnings=warnings,
             engine_version=scriptmark.__version__,
         )

@@ -8,13 +8,15 @@ import json
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
+from pydantic import ValidationError
+
 from scriptmark.config import Settings
 from scriptmark.evaluation import evaluate_results, load_golden, render_markdown
-from scriptmark.export import annotated_pages, export_bundle
+from scriptmark.export import annotated_pages_numbered, export_bundle
 from scriptmark.imaging.preprocess import ImageError
 from scriptmark.imaging.sheets import render_sheets_pdf
 from scriptmark.key import AnswerKeyError, load_key
@@ -23,6 +25,8 @@ from scriptmark.llm.factory import build_provider
 from scriptmark.models import AnswerKey, ScriptResult
 from scriptmark.pipeline import EngineError, GradingEngine
 from scriptmark.pipeline.engine import EngineSettings
+from scriptmark.pipeline.normalize import match_question_id
+from scriptmark.rules import supports_rules
 from scriptmark.store import SessionStore
 
 EXIT_OK = 0
@@ -144,10 +148,15 @@ def _load_key(path: str) -> AnswerKey:
 
 
 def _settings(args: argparse.Namespace) -> Settings:
-    s = Settings.from_env()
-    update: dict[str, Any] = {}
+    env = dict(os.environ)
     if args.provider:
-        update["provider"] = args.provider
+        env["SCRIPTMARK_PROVIDER"] = args.provider
+    try:
+        s = Settings.from_env(env)
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())
+        raise CliError(f"Invalid settings: {problems}") from None
+    update: dict[str, Any] = {}
     if args.model:
         update["model"] = args.model
     if args.base_url:
@@ -165,7 +174,15 @@ def _settings(args: argparse.Namespace) -> Settings:
         update.update(provider="replay", replay_dir=Path(replay))
     elif args.record:
         update.update(record=True, replay_dir=Path(args.record))
-    return s.model_copy(update=update)
+    if not update:
+        return s
+    data = {name: getattr(s, name) for name in Settings.model_fields}
+    data.update(update)
+    try:
+        return Settings.model_validate(data)
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())
+        raise CliError(f"Invalid settings: {problems}") from None
 
 
 def _engine(args: argparse.Namespace) -> GradingEngine:
@@ -174,9 +191,23 @@ def _engine(args: argparse.Namespace) -> GradingEngine:
     return GradingEngine(provider, EngineSettings(max_concurrency=settings.max_concurrency))
 
 
+def _needs_model_for_text(key: AnswerKey, answers: Mapping[str, str]) -> bool:
+    for raw_id, value in answers.items():
+        if not (value or "").strip():
+            continue
+        qid = match_question_id(raw_id, key.question_ids)
+        if qid is not None and not supports_rules(key.question(qid)):
+            return True
+    return False
+
+
 def _add_provider_flags(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("model provider")
-    g.add_argument("--provider", help="nvidia, openrouter, openai, anthropic, openai-compatible")
+    g.add_argument(
+        "--provider",
+        choices=["nvidia", "openrouter", "openai", "anthropic", "openai-compatible"],
+        help="nvidia, openrouter, openai, anthropic, openai-compatible",
+    )
     g.add_argument("--model", help="model name (default depends on provider)")
     g.add_argument("--base-url", help="API base URL")
     g.add_argument("--replay", metavar="DIR", help="answer from recorded responses in DIR (no network)")
@@ -194,7 +225,10 @@ def _cmd_grade(args: argparse.Namespace) -> int:
     if args.store:
         store = SessionStore(args.store)
         if args.assessment:
-            store.get_assessment(args.assessment)
+            try:
+                store.get_assessment(args.assessment)
+            except KeyError:
+                raise CliError(f"Assessment {args.assessment!r} not found in {args.store}") from None
             aid = args.assessment
         else:
             aid = store.create_assessment(key).assessment_id
@@ -203,8 +237,8 @@ def _cmd_grade(args: argparse.Namespace) -> int:
     if args.annotate:
         out = Path(args.annotate)
         out.mkdir(parents=True, exist_ok=True)
-        for n, png in enumerate(annotated_pages(result, key), start=1):
-            (out / f"page_{n}.png").write_bytes(png)
+        for num, png in annotated_pages_numbered(result, key):
+            (out / f"page_{num}.png").write_bytes(png)
     _emit_result(result, args.json)
     return EXIT_OK
 
@@ -247,7 +281,12 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 def _cmd_text(args: argparse.Namespace) -> int:
     key = _load_key(args.key)
     answers = load_answers(Path(args.answers))
-    result = _engine(args).grade_text(key, answers, student_ref=args.student or "")
+    settings = _settings(args)
+    if _needs_model_for_text(key, answers):
+        engine = GradingEngine(build_provider(settings), EngineSettings(max_concurrency=settings.max_concurrency))
+    else:
+        engine = GradingEngine(None, EngineSettings(max_concurrency=settings.max_concurrency))
+    result = engine.grade_text(key, answers, student_ref=args.student or "")
     _emit_result(result, args.json)
     return EXIT_OK
 
@@ -275,8 +314,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     else:
         print(render_markdown(report))
     if args.out:
-        Path(args.out).write_text(render_markdown(report), encoding="utf-8")
-        print(f"Report written to {args.out}", file=sys.stderr)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_markdown(report), encoding="utf-8")
+        print(f"Report written to {out}", file=sys.stderr)
     return EXIT_OK
 
 

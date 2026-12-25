@@ -77,7 +77,10 @@ class SettingsView:
         self.model.hint_text = DEFAULT_MODELS.get(provider, "model name")
         self.base_url.value = s.base_url or ""
         self.base_url.hint_text = DEFAULT_BASE_URLS.get(provider, "https://…/v1")
-        self.api_key.value = s.api_key.get_secret_value() if s.api_key else ""
+        self.api_key.value = ""
+        self.api_key.hint_text = (
+            "Key is set (leave blank to keep, or enter a new key)" if s.api_key else "Paste your API key"
+        )
         self.concurrency.value = min(max(s.max_concurrency, 1), 8)
         self.concurrency_text.value = self._concurrency_label(int(self.concurrency.value))
         self._apply_demo(c.demo_mode)
@@ -146,8 +149,17 @@ class SettingsView:
 
     def _on_provider(self, e: Any = None) -> None:
         name = self.provider.value or "nvidia"
+        self.model.value = ""
         self.model.hint_text = DEFAULT_MODELS.get(name, "model name")
+        self.base_url.value = ""
         self.base_url.hint_text = DEFAULT_BASE_URLS.get(name, "https://…/v1")
+        self.api_key.value = ""
+        same = name == self.controller.real_provider
+        self.api_key.hint_text = (
+            "Key is set (leave blank to keep, or enter a new key)"
+            if same and self.controller.settings.api_key
+            else "Paste your API key for this provider"
+        )
         self.ctx.update()
 
     def _on_demo(self, e: Any = None) -> None:
@@ -163,12 +175,18 @@ class SettingsView:
         try:
             changes: dict[str, Any] = {"max_concurrency": int(self.concurrency.value or 1)}
             if not self.controller.demo_mode:
+                selected = self.provider.value or "nvidia"
+                switched = selected != self.controller.real_provider
                 changes.update(
-                    provider=self.provider.value or "nvidia",
+                    provider=selected,
                     model=self.model.value,
                     base_url=self.base_url.value,
-                    api_key=self.api_key.value,
                 )
+                typed_key = (self.api_key.value or "").strip()
+                if typed_key:
+                    changes["api_key"] = typed_key
+                elif switched:
+                    changes["api_key"] = None
             self.controller.update_settings(**changes)
         except Exception as exc:
             self.ctx.fail(exc)

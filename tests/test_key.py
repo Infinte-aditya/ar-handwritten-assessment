@@ -19,10 +19,25 @@ def write(tmp_path: Path, name: str, text: str) -> Path:
     return p
 
 
-def test_loads_prototype_key() -> None:
-    key = load_key(ROOT / "prototype" / "answer_key.json")
-    assert key.total_marks == 20
-    assert key.question_ids == ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7"]
+def test_loads_legacy_object_key(tmp_path: Path) -> None:
+    raw = {
+        "title": "Sample General Science Quiz",
+        "questions": [
+            {"id": "Q1", "marks": 2, "answer": "Newton", "accept": ["N"]},
+            {"id": "Q2", "marks": 2, "scheme": "choice", "answer": "B", "accept": ["Mitochondria"]},
+            {"id": "Q3", "marks": 3, "scheme": "numeric", "answer": 3},
+            {
+                "id": "Q4",
+                "marks": 5,
+                "scheme": "keywords",
+                "key_points": [{"point": "light", "keywords": ["sunlight"], "marks": 5}],
+            },
+        ],
+    }
+    key = load_key(write(tmp_path, "legacy.json", json.dumps(raw)))
+    assert key.total_marks == 12
+    assert key.question_ids == ["Q1", "Q2", "Q3", "Q4"]
+    assert key.question("Q1").scheme == "exact"
 
 
 def test_bare_list_uses_file_stem_as_title(tmp_path: Path) -> None:
@@ -108,10 +123,19 @@ def test_bad_syntax_and_extension(tmp_path: Path) -> None:
 
 
 def test_save_roundtrip(tmp_path: Path) -> None:
-    key = load_key(ROOT / "prototype" / "answer_key.json")
+    key = load_key(ROOT / "demo" / "keys" / "science_quiz.json")
     for name in ("out.json", "out.yaml"):
         save_key(key, tmp_path / name)
         assert load_key(tmp_path / name) == key
+
+
+def test_nan_and_inf_rejected(tmp_path: Path) -> None:
+    p = write(tmp_path, "bad.yaml", "- {id: Q1, marks: 1, scheme: numeric, answer: .nan}\n")
+    with pytest.raises(AnswerKeyError):
+        load_key(p)
+    p2 = write(tmp_path, "bad2.yaml", "- {id: Q1, marks: .inf, scheme: exact, answer: x}\n")
+    with pytest.raises(AnswerKeyError):
+        load_key(p2)
 
 
 def test_demo_key_total_24() -> None:

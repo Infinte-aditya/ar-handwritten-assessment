@@ -144,16 +144,18 @@ class ResultsView:
     async def _on_export(self, e: Any = None) -> None:
         try:
             if self.ctx.is_web:
-                tmp = Path(tempfile.mkdtemp(prefix="scriptmark-export-"))
-                folder = await self.ctx.run_blocking(self.controller.export, tmp / "scriptmark-results")
-                archive = await self.ctx.run_blocking(
-                    shutil.make_archive, str(tmp / "scriptmark-results"), "zip", str(folder)
-                )
+                with tempfile.TemporaryDirectory(prefix="scriptmark-export-") as tmp_dir:
+                    tmp = Path(tmp_dir)
+                    folder = await self.ctx.run_blocking(self.controller.export, tmp / "scriptmark-results")
+                    archive = await self.ctx.run_blocking(
+                        shutil.make_archive, str(tmp / "scriptmark-results"), "zip", str(folder)
+                    )
+                    data = Path(archive).read_bytes()
                 await self.ctx.save_file(
                     title="Save results",
                     file_name="scriptmark-results.zip",
                     extensions=["zip"],
-                    data=Path(archive).read_bytes(),
+                    data=data,
                 )
                 self.ctx.notify("Results downloaded as a zip file.")
                 return

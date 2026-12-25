@@ -176,15 +176,19 @@ def _final_number(text: Any) -> tuple[float | None, bool]:
     var_lines = [ln for ln in lines if _VAR_LINE_RE.match(ln)]
     group = answer_lines or var_lines
     chosen = group or lines[-1:]
-    values: list[float] = []
-    for ln in chosen:
-        tail = ln.rsplit("=", 1)[-1]
-        nums = _numbers(tail) or _numbers(ln)
-        values.append(nums[-1])
-        if len(_distinct(_numbers(tail))) > 1:
-            return values[-1], True
-    ambiguous = len(_distinct(values)) > 1 or (not group and len(_distinct(_numbers(prepared))) > 1)
-    return values[-1], ambiguous
+    last = chosen[-1]
+    tail = last.rsplit("=", 1)[-1]
+    nums = _numbers(tail) or _numbers(last)
+    value = nums[-1]
+    last_tail_ambiguous = len(_distinct(_numbers(tail))) > 1
+    if answer_lines:
+        ans_vals = [(_numbers(ln.rsplit("=", 1)[-1]) or _numbers(ln))[-1] for ln in answer_lines]
+        ambiguous = last_tail_ambiguous or len(_distinct(ans_vals)) > 1
+    elif var_lines:
+        ambiguous = last_tail_ambiguous
+    else:
+        ambiguous = last_tail_ambiguous or len(_distinct(_numbers(prepared))) > 1
+    return value, ambiguous
 
 
 def parse_final_number(text: Any) -> float | None:
@@ -227,7 +231,7 @@ def grade_rule(question: Question, answer: str) -> RuleResult:
     if isinstance(question, NumericQuestion):
         return _numeric(question, answer)
     if isinstance(question, ChoiceQuestion):
-        return _choice(question, norm)
+        return _choice(question, norm, answer)
     if isinstance(question, KeywordsQuestion):
         return _keywords(question, norm)
     raise ValueError(f"Unsupported scheme: {question.scheme}")  # pragma: no cover
@@ -260,8 +264,15 @@ def _numeric(q: NumericQuestion, answer: str) -> RuleResult:
     return RuleResult(0.0, [f"Incorrect: read {fmt_mark(value)}, expected {fmt_mark(q.answer)}."], uncertain=uncertain)
 
 
-def _option_labels(cleaned: str) -> set[str]:
-    return {t for t in cleaned.split() if _LABEL_RE.match(t)}
+_PUNCT_LABEL_RE = re.compile(r"(?:^|[\s,/])([a-h])[).:]\s+\S", re.IGNORECASE)
+
+
+def _option_labels(cleaned: str, raw: str = "") -> set[str]:
+    tokens = [t for part in cleaned.split() for t in part.split("/") if t]
+    non_filler = [t for t in tokens if t not in _FILLER]
+    if non_filler and all(_LABEL_RE.match(t) for t in non_filler):
+        return set(non_filler)
+    return {m.group(1).casefold() for m in _PUNCT_LABEL_RE.finditer(raw)}
 
 
 def _options_mentioned(q: ChoiceQuestion, cleaned: str) -> int:
@@ -273,9 +284,9 @@ def _options_mentioned(q: ChoiceQuestion, cleaned: str) -> int:
     return count
 
 
-def _choice(q: ChoiceQuestion, norm: str) -> RuleResult:
+def _choice(q: ChoiceQuestion, norm: str, raw: str = "") -> RuleResult:
     cleaned = re.sub(r"^(?:option|letter|choice)\s+", "", norm).strip()
-    if len(_option_labels(cleaned)) > 1 or _options_mentioned(q, cleaned) > 1:
+    if len(_option_labels(cleaned, raw)) > 1 or _options_mentioned(q, cleaned) > 1:
         return RuleResult(0.0, ["More than one option was given."], uncertain=[MULTIPLE_OPTIONS])
     for accepted in q.accepted_answers:
         acc = canonical(accepted)

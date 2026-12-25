@@ -171,3 +171,20 @@ def test_rules_uncertain_is_capped_and_flagged(key: AnswerKey) -> None:
     assert apply_review_flags(g).needs_review
     clean, _ = grade_question(key.question("Q3"), tr("Q3", "2x + 5 = 11\nx = 3", 0.95), None)
     assert clean.awarded == 3 and clean.confidence == pytest.approx(0.95) and not clean.needs_review
+
+
+def test_keywords_ignores_final_answer_snippet(key: AnswerKey) -> None:
+    t = Transcription(
+        question_id="Q4",
+        text="Plants use sunlight, carbon dioxide and water to make glucose and release oxygen.",
+        confidence=0.95,
+        final_answer="oxygen",
+    )
+    g, _ = grade_question(key.question("Q4"), t, None)
+    assert g.awarded == 5.0 and not g.needs_review
+
+
+def test_blank_text_ignores_stray_final_answer(key: AnswerKey) -> None:
+    t = Transcription(question_id="Q1", text="", confidence=0.95, final_answer="Newton")
+    g, _ = grade_question(key.question("Q1"), t, None)
+    assert g.awarded == 0.0 and g.feedback == ["No answer given."]

@@ -186,7 +186,7 @@ class OpenAICompatProvider:
         started = time.perf_counter()
         mode = self._json_mode
         response = self._post(self._payload(request, mode))
-        if response.status_code == 400 and mode != "none" and "response_format" in response.text:
+        if response.status_code == 400 and mode != "none" and "response_format" in response.text.lower():
             logger.info("server rejected response_format; retrying without it")
             response = self._post(self._payload(request, "none"))
         raise_for_status(response)

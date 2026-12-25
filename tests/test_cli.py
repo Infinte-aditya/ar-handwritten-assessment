@@ -148,9 +148,46 @@ def test_provider_error_exit_3(
 
     monkeypatch.setattr(cli, "build_provider", boom)
     f = tmp_path / "a.txt"
-    f.write_text("Q1: N")
+    f.write_text("Q1: N\nQ8: The moon reflects sunlight.")
     assert cli.main(["text", "--key", str(DEMO_KEY), "--answers", str(f)]) == 3
     assert "No API key" in capsys.readouterr().err
+
+
+def test_text_rules_only_needs_no_api_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    for var in ("NVIDIA_API_KEY", "OPENAI_API_KEY", "SCRIPTMARK_API_KEY", "VISION_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    f = tmp_path / "a.txt"
+    f.write_text("Q1: Newton\nQ2: B\nQ3: x = 3")
+    assert cli.main(["text", "--key", str(DEMO_KEY), "--answers", str(f)]) == 0
+    assert "Total: 7/24" in capsys.readouterr().out
+
+
+def test_cli_provider_flag_uses_target_vendor_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "oai-secret")
+    monkeypatch.delenv("SCRIPTMARK_PROVIDER", raising=False)
+    monkeypatch.delenv("SCRIPTMARK_API_KEY", raising=False)
+    args = cli.build_parser().parse_args(["grade", "--key", str(DEMO_KEY), "--provider", "openai", "p.jpg"])
+    s = cli._settings(args)
+    assert s.provider == "openai"
+    assert s.api_key is not None and s.api_key.get_secret_value() == "oai-secret"
+
+
+def test_cli_bad_assessment_and_env_errors_exit_1(
+    use_fake: FakeProvider,
+    sheet_png: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["grade", "--key", str(DEMO_KEY), str(sheet_png), "--store", str(db), "--assessment", "NOPE"]) == 1
+    assert "not found" in capsys.readouterr().err
+    monkeypatch.setenv("SCRIPTMARK_TIMEOUT", "not-a-number")
+    assert cli.main(["grade", "--key", str(DEMO_KEY), str(sheet_png)]) == 1
+    assert "Invalid settings" in capsys.readouterr().err
 
 
 def test_offline_without_recordings(

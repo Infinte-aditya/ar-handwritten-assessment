@@ -76,7 +76,7 @@ class QuestionCard:
         )
         self.approve = ft.Switch(label="Approved", value=result.is_approved(question_id), on_change=self._on_approve)
         self.header = ft.Container()
-        self.container = ft.Container(key=question_id, on_click=self._on_select)
+        self.container = ft.Container(key=ft.ScrollKey(question_id), on_click=self._on_select)  # type: ignore[call-arg]
         self.update_summary(result)
         self.container.content = self._body(result, grade)
 
@@ -317,8 +317,7 @@ class ReviewView:
         tiles: list[ft.Control] = []
         selected = self.controller.selected_script_id
         for s in self.controller.scripts:
-            n = s.needs_review_count - sum(1 for g in s.grades if g.needs_review and s.is_approved(g.question_id))
-            n = max(n, 0)
+            n = s.needs_review_count
             trailing: ft.Control = (
                 t.pill(str(n), t.STATUS_COLOURS["review"], icon=ft.Icons.FLAG, tooltip=f"{n} to review")
                 if n
@@ -343,20 +342,24 @@ class ReviewView:
             )
         self.list_column.controls = tiles
 
-    def _show_script(self) -> None:
+    def _show_script(self, question_id: str | None = None) -> None:
         """(Re)build the title, question cards and page image for the selected script."""
         result = self.controller.selected_script
         if result is None:
             return
         if self._shown_script != result.script_id:
             self.page_index = 0
-            self.current_qid = None
+            self.current_qid = question_id
             self._shown_script = result.script_id
+        elif question_id is not None:
+            self.current_qid = question_id
         order = {qid: n for n, qid in enumerate(self.controller.key.question_ids)} if self.controller.key else {}
         qids = sorted((g.question_id for g in result.grades), key=lambda q: order.get(q, len(order)))
         if self.current_qid not in qids:
             pending = [q for s, q in self.controller.needing_review() if s == result.script_id]
             self.current_qid = pending[0] if pending else (qids[0] if qids else None)
+        if self.current_qid is not None and result.script_id in self._rendered:
+            self._sync_page_for(result, self.current_qid)
         self.title.value = display_name(result)
         self._update_total(result)
         self.cards = {qid: QuestionCard(self, result, qid) for qid in qids}
@@ -427,6 +430,9 @@ class ReviewView:
             if token != self._render_token or sid != self.controller.selected_script_id:
                 return
             self._rendered[sid] = pages
+        result = self.controller.selected_script
+        if result is not None and self.current_qid is not None:
+            self._sync_page_for(result, self.current_qid)
         self._show_image()
         self.ctx.update()
 
@@ -451,10 +457,8 @@ class ReviewView:
             self.controller.select(script_id)
         except KeyError:
             return
-        if question_id is not None:
-            self.current_qid = question_id
         self._render_list()
-        self._show_script()
+        self._show_script(question_id)
         self.ctx.update()
         if question_id is not None:
             self._reveal(question_id)
@@ -470,20 +474,23 @@ class ReviewView:
         self._jump_to_page(question_id)
         self.ctx.update()
 
-    def _jump_to_page(self, question_id: str) -> None:
-        result = self.controller.selected_script
-        if result is None:
-            return
+    def _sync_page_for(self, result: ScriptResult, question_id: str) -> bool:
         try:
             box = result.grade(question_id).transcription.bbox
         except KeyError:
-            return
+            return False
         if (
             box is not None
             and box.page != self.page_index
             and sid_has_pages(self._rendered, result.script_id, box.page)
         ):
             self.page_index = box.page
+            return True
+        return False
+
+    def _jump_to_page(self, question_id: str) -> None:
+        result = self.controller.selected_script
+        if result is not None and self._sync_page_for(result, question_id):
             self._show_image()
 
     def _reveal(self, question_id: str) -> None:
@@ -569,9 +576,6 @@ class ReviewView:
             self.open_script(*nxt)
 
     async def remark(self, script_id: str, question_id: str, text: str) -> None:
-        if not text.strip():
-            self.ctx.notify("Type what the student wrote first, then press Re-mark.", error=True)
-            return
         card = self.cards.get(question_id)
         if card is not None:
             card.remark.disabled = True

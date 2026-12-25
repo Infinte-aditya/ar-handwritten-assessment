@@ -148,3 +148,9 @@ def test_bbox_is_normalised_to_stored_page_image(tmp_path: Path) -> None:
     # expected pixel rect: x 100..300, y 100..150
     assert diff[105:145, 105:295].any()
     assert not diff[:60, :].any() and not diff[:, :60].any() and not diff[:, 340:].any()
+
+
+def test_safe_filename_avoids_windows_reserved() -> None:
+    for name in ("CON", "prn", "Aux", "nul", "COM1", "lpt9", "con.txt"):
+        safe = export.safe_filename(name)
+        assert safe.startswith("_"), (name, safe)

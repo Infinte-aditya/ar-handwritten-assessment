@@ -211,11 +211,11 @@ class AssessmentView:
         name = f"{safe_filename(key.title)}_answer_sheets.pdf"
         try:
             if self.ctx.is_web:
-                tmp = Path(tempfile.mkdtemp(prefix="scriptmark-")) / name
-                await self.ctx.run_blocking(self.controller.write_sheets, tmp)
-                await self.ctx.save_file(
-                    title="Save answer sheets", file_name=name, extensions=["pdf"], data=tmp.read_bytes()
-                )
+                with tempfile.TemporaryDirectory(prefix="scriptmark-") as tmp_dir:
+                    tmp = Path(tmp_dir) / name
+                    await self.ctx.run_blocking(self.controller.write_sheets, tmp)
+                    data = tmp.read_bytes()
+                await self.ctx.save_file(title="Save answer sheets", file_name=name, extensions=["pdf"], data=data)
                 self.ctx.notify("Answer sheets downloaded.")
                 return
             target = await self.ctx.save_file(title="Save answer sheets", file_name=name, extensions=["pdf"])

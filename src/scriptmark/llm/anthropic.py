@@ -87,7 +87,9 @@ class AnthropicProvider:
         try:
             body = response.json()
             blocks = [b for b in body["content"] if b.get("type", "text") == "text"]
-            text = str(blocks[0]["text"])
+            if not blocks:
+                raise IndexError("no text blocks")
+            text = "".join(str(b["text"]) for b in blocks)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ResponseFormatError("unexpected response shape from Anthropic API") from exc
         if body.get("stop_reason") == "max_tokens":

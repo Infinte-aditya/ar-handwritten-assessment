@@ -27,6 +27,7 @@ from scriptmark.llm.factory import build_provider
 from scriptmark.models import AnswerKey, ScriptResult, status_for
 from scriptmark.pipeline import EngineError, EngineSettings, GradingEngine
 from scriptmark.pipeline.engine import Mode, ProgressFn
+from scriptmark.rules import supports_rules
 from scriptmark.store import UNSET, Assessment, SessionStore
 
 log = logging.getLogger(__name__)
@@ -259,7 +260,13 @@ class AppController:
     def regrade(self, script_id: str, question_id: str, text: str) -> ScriptResult:
         """Re-mark one question from the teacher's corrected reading of the handwriting."""
         _, key = self._require_key()
-        new = self.engine().regrade_question(key, self.script(script_id), question_id, text)
+        try:
+            q = key.question(question_id)
+        except KeyError:
+            raise EngineError(f"Question {question_id} is not in this answer key or result.") from None
+        needs_model = not supports_rules(q) and bool(text.strip())
+        engine = self.engine() if needs_model else (self._engine or GradingEngine(None))
+        new = engine.regrade_question(key, self.script(script_id), question_id, text)
         self.store.update_script(new, action="regraded", question_id=question_id)
         return self._refresh(script_id)
 

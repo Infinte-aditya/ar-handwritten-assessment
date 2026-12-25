@@ -31,6 +31,7 @@ class GradeView:
         self.pages: list[Path] = []
         self.last_result: ScriptResult | None = None
         self.grading = False
+        self._assessment_id: str | None = None
         self.root = ft.Container(expand=True, padding=t.SPACE_XL)
         self.student = ft.TextField(
             label="Student name or ID (optional)",
@@ -70,6 +71,12 @@ class GradeView:
     # ------------------------------------------------------------------ rendering
 
     def refresh(self) -> None:
+        current_id = self.controller.assessment.assessment_id if self.controller.assessment else None
+        if current_id != self._assessment_id:
+            self._assessment_id = current_id
+            self.pages = []
+            self.last_result = None
+            self.student.value = ""
         if self.controller.key is None:
             self.root.content = t.empty_state(
                 ft.Icons.ASSIGNMENT,
@@ -268,6 +275,7 @@ class GradeView:
         self.pages = []
         self.last_result = None
         self.student.value = ""
+        self.ctx.cleanup_uploads()
         self.refresh()
         self.ctx.update()
 
@@ -300,6 +308,7 @@ class GradeView:
             self.last_result = result
             self.pages = []
             self.student.value = ""
+            self.ctx.cleanup_uploads()
             flagged = result.needs_review_count
             self.ctx.notify(
                 f"{display_name(result)} graded: {fmt_mark(result.final_total)} / {fmt_mark(result.max_total)}"

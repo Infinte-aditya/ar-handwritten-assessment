@@ -226,3 +226,20 @@ def test_expected_answer_in_working_but_not_final_is_flagged(text: str) -> None:
 def test_clean_wrong_answer_is_not_flagged() -> None:
     r = grade_rule(q(scheme="numeric", answer=3, marks=3), "x = 5")
     assert r.awarded == 0 and r.uncertain == []
+
+
+def test_final_number_multiline_var_steps() -> None:
+    k = q(scheme="numeric", answer=6, marks=3)
+    res = grade_rule(k, "x = 11 - 5\nx = 6")
+    assert res.awarded == 3.0 and not res.uncertain
+    k2 = q(scheme="numeric", answer=3, marks=3)
+    res2 = grade_rule(k2, "x = (11 - 5) / 2\nx = 3")
+    assert res2.awarded == 3.0 and not res2.uncertain
+
+
+def test_choice_option_containing_article_a() -> None:
+    k = q(marks=2, scheme="choice", answer="B", accept=["A plant"], options=["A) A rock", "B) A plant"])
+    res = grade_rule(k, "B) A plant")
+    assert res.awarded == 2.0 and not res.uncertain
+    res_multi = grade_rule(k, "A) A rock or B) A plant")
+    assert res_multi.awarded == 0.0 and res_multi.uncertain == ["more than one option given"]
