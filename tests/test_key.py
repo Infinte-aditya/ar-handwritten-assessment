@@ -1,0 +1,122 @@
+"""Tests for answer-key loading and saving."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scriptmark.key import AnswerKeyError, load_key, save_key
+from scriptmark.models import NumericQuestion
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write(tmp_path: Path, name: str, text: str) -> Path:
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_loads_prototype_key() -> None:
+    key = load_key(ROOT / "prototype" / "answer_key.json")
+    assert key.total_marks == 20
+    assert key.question_ids == ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7"]
+
+
+def test_bare_list_uses_file_stem_as_title(tmp_path: Path) -> None:
+    p = write(tmp_path, "my_quiz.json", json.dumps([{"id": "Q1", "marks": 1, "answer": "yes"}]))
+    key = load_key(p)
+    assert key.title == "my_quiz"
+    assert key.questions[0].scheme == "exact"
+
+
+def test_yaml_key_loads(tmp_path: Path) -> None:
+    p = write(
+        tmp_path,
+        "k.yaml",
+        "title: T\nquestions:\n  - {id: Q1, marks: 2, scheme: exact, answer: Newton}\n",
+    )
+    assert load_key(p).total_marks == 2
+    p2 = write(tmp_path, "k2.yml", "- {id: Q1, marks: 1, answer: x}\n")
+    assert load_key(p2).title == "k2"
+
+
+def test_numeric_string_answer_coerced(tmp_path: Path) -> None:
+    p = write(tmp_path, "k.json", json.dumps([{"id": "Q1", "marks": 1, "scheme": "numeric", "answer": "3"}]))
+    q = load_key(p).questions[0]
+    assert isinstance(q, NumericQuestion)
+    assert q.answer == 3.0
+
+
+def test_numeric_with_unit(tmp_path: Path) -> None:
+    p = write(
+        tmp_path, "k.json", json.dumps([{"id": "Q1", "marks": 1, "scheme": "numeric", "answer": 5, "unit": "km/h"}])
+    )
+    q = load_key(p).questions[0]
+    assert isinstance(q, NumericQuestion) and q.unit == "km/h"
+
+
+def test_numeric_bad_answer_message(tmp_path: Path) -> None:
+    p = write(
+        tmp_path, "science_quiz.json", json.dumps([{"id": "Q3", "marks": 1, "scheme": "numeric", "answer": "abc"}])
+    )
+    with pytest.raises(AnswerKeyError) as ei:
+        load_key(p)
+    msg = str(ei.value)
+    assert msg.startswith("science_quiz.json: ")
+    assert "Q3" in msg and "answer" in msg
+    assert "must be a number" in msg
+
+
+def test_rubric_sum_mismatch(tmp_path: Path) -> None:
+    raw = [
+        {
+            "id": "Q8",
+            "marks": 4,
+            "scheme": "rubric",
+            "criteria": [{"id": "c1", "description": "d", "marks": 1}],
+        }
+    ]
+    with pytest.raises(AnswerKeyError, match="sum to"):
+        load_key(write(tmp_path, "k.json", json.dumps(raw)))
+
+
+def test_duplicate_ids_case_insensitive(tmp_path: Path) -> None:
+    raw = [{"id": "Q1", "marks": 1, "answer": "a"}, {"id": "q1", "marks": 1, "answer": "b"}]
+    with pytest.raises(AnswerKeyError, match="Duplicate"):
+        load_key(write(tmp_path, "k.json", json.dumps(raw)))
+
+
+def test_one_line_per_problem(tmp_path: Path) -> None:
+    raw = [{"id": "Q1", "marks": 0, "answer": "a"}, {"id": "Q2", "marks": 1, "scheme": "magic"}]
+    with pytest.raises(AnswerKeyError) as ei:
+        load_key(write(tmp_path, "k.json", json.dumps(raw)))
+    lines = str(ei.value).splitlines()
+    assert len(lines) >= 2
+    assert all(line.startswith("k.json: ") for line in lines)
+
+
+def test_bad_syntax_and_extension(tmp_path: Path) -> None:
+    with pytest.raises(AnswerKeyError, match=r"k\.json"):
+        load_key(write(tmp_path, "k.json", "{not json"))
+    with pytest.raises(AnswerKeyError, match="unsupported"):
+        load_key(write(tmp_path, "k.txt", "x"))
+    with pytest.raises(AnswerKeyError, match="not found"):
+        load_key(tmp_path / "missing.json")
+
+
+def test_save_roundtrip(tmp_path: Path) -> None:
+    key = load_key(ROOT / "prototype" / "answer_key.json")
+    for name in ("out.json", "out.yaml"):
+        save_key(key, tmp_path / name)
+        assert load_key(tmp_path / name) == key
+
+
+def test_demo_key_total_24() -> None:
+    key = load_key(ROOT / "demo" / "keys" / "science_quiz.json")
+    assert key.total_marks == 24
+    assert key.title == "Grade 8 General Science — Unit Test"
+    assert key.question("Q8").scheme == "rubric"
+    assert key.question("Q4").answer_lines == 6
